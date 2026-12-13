@@ -17,6 +17,9 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 groq_client = Groq(api_key=GROQ_KEY) if GROQ_KEY else None
 
+# kickholds ativos: uid -> task
+KICKHOLDS = {}
+
 # ---------------- utilidades ----------------
 def normalizar_uid(uid: str) -> str:
     uid = str(uid).strip()
@@ -47,11 +50,9 @@ def fmt_duracao(seg: int) -> str:
     return " ".join(partes) or "0s"
 
 def ok(v):
-    """null/None → 'sucesso'."""
     return "sucesso" if v is None else v
 
 def okDeep(obj):
-    """Aplica ok() recursivamente em listas e dicts."""
     if obj is None:
         return "sucesso"
     if isinstance(obj, list):
@@ -61,7 +62,6 @@ def okDeep(obj):
     return obj
 
 def get_worker(path: str, params: dict = None, timeout: int = 30):
-    """GET no worker. Não ecoa URL nem corpo cru em caso de erro."""
     try:
         r = requests.get(f"{WORKER_URL}{path}", params=params or {}, timeout=timeout)
         try:
@@ -321,7 +321,7 @@ async def status(ctx, uid: str):
         await ctx.send(embed=embed)
 
 # ==================================================================
-# AÇÕES — kick e kickhold
+# KICK
 # ==================================================================
 @bot.command(name='kick', help='Expulsa o jogador agora (worker /rpc/kick). Uso: !kick <uid>')
 async def kick(ctx, uid: str):
@@ -344,59 +344,69 @@ async def kick(ctx, uid: str):
     embed.add_field(name="Resposta crua", value=f"```json\n{fmt_json(data.get('resposta'), 900)}\n```", inline=False)
     await ctx.send(embed=embed)
 
-async def _kickhold(ctx, uid: str, duracao_s: int, intervalo_s: int = 5):
-    if duracao_s <= 0:
-        return await enviar_erro(ctx, "Duração precisa ser > 0 (ex.: 20m, 1h).")
+# ==================================================================
+# KICKHOLD (background, não para quando sai, kicka de novo se entrar)
+# ==================================================================
+async def _kickhold_task(ctx, uid: str, duracao_s: int, intervalo_s: int):
     inicio = time.monotonic()
     rodadas = 0
-    saiu_em = None
+    kicks_enviados = 0
+    kicks_em_sala = 0
+    ultima_sala = None
     erro_count = 0
 
-    em_sala, sala, erro = esta_em_sala(uid)
-    if erro:
-        return await enviar_erro(ctx, f"Não consegui consultar estado: {erro}")
-    if not em_sala:
-        embed = discord.Embed(
-            title="ℹ️ Alvo já está fora de sala",
-            description=f"`{uid}` não está em nenhuma sala. Nada a fazer.",
-            color=discord.Color.greyple()
-        )
-        return await ctx.send(embed=embed)
-
-    await ctx.send(
-        f"🔁 Kickhold em `{uid}` por até **{fmt_duracao(duracao_s)}** "
-        f"(reenvio a cada {intervalo_s}s, para quando sair).\n"
-        f"Sala inicial: **{ok(sala.get('roomname'))}**"
-    )
-
-    while True:
-        if time.monotonic() - inicio >= duracao_s:
-            break
-        rodadas += 1
-        data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=45)
-        if data is None:
-            erro_count += 1
-            if erro_count >= 3:
-                await ctx.send(f"⚠️ 3 erros seguidos, parando. Último: {erro}")
+    try:
+        while True:
+            if time.monotonic() - inicio >= duracao_s:
                 break
+
+            rodadas += 1
+            em_sala, sala, erro = esta_em_sala(uid)
+
+            if erro:
+                erro_count += 1
+                if erro_count >= 5:
+                    await ctx.send(f"⚠️ 5 erros seguidos consultando estado de `{uid}`, parando. Último: {erro}")
+                    break
+                await asyncio.sleep(intervalo_s)
+                continue
+            erro_count = 0
+
+            if em_sala:
+                nome_sala = sala.get('roomname') if sala else "?"
+                if ultima_sala is not None and nome_sala != ultima_sala:
+                    await ctx.send(f"🔄 `{uid}` entrou em outra sala: **{ok(nome_sala)}** — kickando de novo.")
+                ultima_sala = nome_sala
+
+                data, erro_kick = get_worker("/rpc/kick", {"alvo": uid}, timeout=45)
+                kicks_enviados += 1
+                if data is None:
+                    erro_count += 1
+                    if erro_count >= 5:
+                        await ctx.send(f"⚠️ 5 erros seguidos no kick de `{uid}`, parando. Último: {erro_kick}")
+                        break
+                else:
+                    kicks_em_sala += 1
+                    depois = sala_ou_none(data.get('depois'))
+                    if not depois:
+                        ultima_sala = None
+
             await asyncio.sleep(intervalo_s)
-            continue
-        erro_count = 0
-        depois = sala_ou_none(data.get('depois'))
-        if not depois:
-            saiu_em = rodadas
-            break
-        await asyncio.sleep(intervalo_s)
 
-    embed = discord.Embed(title="🔁 Kickhold finalizado", color=discord.Color.orange())
-    embed.add_field(name="Alvo", value=str(uid), inline=True)
-    embed.add_field(name="Duração limite", value=fmt_duracao(duracao_s), inline=True)
-    embed.add_field(name="Reenvios", value=str(rodadas), inline=True)
-    embed.add_field(name="Saiu?", value="Sim" if saiu_em else "Não (limite atingido)", inline=True)
-    embed.add_field(name="Saiu no reenvio", value=str(saiu_em or '—'), inline=True)
-    await ctx.send(embed=embed)
+    finally:
+        KICKHOLDS.pop(uid, None)
+        embed = discord.Embed(title="🔁 Kickhold finalizado", color=discord.Color.orange())
+        embed.add_field(name="Alvo", value=str(uid), inline=True)
+        embed.add_field(name="Duração limite", value=fmt_duracao(duracao_s), inline=True)
+        embed.add_field(name="Rodadas", value=str(rodadas), inline=True)
+        embed.add_field(name="Kicks enviados", value=str(kicks_enviados), inline=True)
+        embed.add_field(name="Kicks com alvo em sala", value=str(kicks_em_sala), inline=True)
+        try:
+            await ctx.send(embed=embed)
+        except Exception:
+            pass
 
-@bot.command(name='kickhold', help='Reenvia kick enquanto o alvo estiver em sala. Uso: !kickhold <uid> <duração> [intervalo]')
+@bot.command(name='kickhold', help='Reenvia kick até o tempo acabar, mesmo se o alvo sair. Uso: !kickhold <uid> <duração> [intervalo]')
 async def kickhold(ctx, uid: str, duracao: str, intervalo: int = 5):
     try:
         uid = normalizar_uid(uid)
@@ -404,17 +414,42 @@ async def kickhold(ctx, uid: str, duracao: str, intervalo: int = 5):
         intervalo = max(1, min(intervalo, 60))
     except ValueError as e:
         return await enviar_erro(ctx, e)
-    await _kickhold(ctx, uid, seg, intervalo)
+
+    if uid in KICKHOLDS:
+        return await enviar_erro(ctx, f"Já existe um kickhold ativo para `{uid}`. Use `!kickholdstop {uid}` antes.")
+
+    em_sala, sala, erro = esta_em_sala(uid)
+    if erro:
+        await ctx.send(f"⚠️ Não consegui consultar estado inicial: {erro}")
+    sala_inicial = sala.get('roomname') if sala else "fora"
+
+    await ctx.send(
+        f"🔁 Kickhold em `{uid}` por até **{fmt_duracao(seg)}** (intervalo {intervalo}s).\n"
+        f"Vou kickar sempre que ele estiver em sala — se sair e entrar em outra, kicko de novo.\n"
+        f"Sala inicial: **{ok(sala_inicial)}**"
+    )
+
+    task = asyncio.create_task(_kickhold_task(ctx, uid, seg, intervalo))
+    KICKHOLDS[uid] = task
 
 @bot.command(name='kickloop', help='Alias de !kickhold. Uso: !kickloop <uid> <duração> [intervalo]')
 async def kickloop(ctx, uid: str, duracao: str = "1m", intervalo: int = 5):
+    await kickhold(ctx, uid, duracao, intervalo)
+
+@bot.command(name='kickholdstop', help='Cancela um kickhold ativo. Uso: !kickholdstop <uid>')
+async def kickholdstop(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
-        seg = parse_duracao(duracao)
-        intervalo = max(1, min(intervalo, 60))
     except ValueError as e:
         return await enviar_erro(ctx, e)
-    await _kickhold(ctx, uid, seg, intervalo)
+    task = KICKHOLDS.get(uid)
+    if not task:
+        return await enviar_erro(ctx, f"Nenhum kickhold ativo para `{uid}`.")
+    task.cancel()
+    KICKHOLDS.pop(uid, None)
+    embed = discord.Embed(title="🛑 Kickhold cancelado", color=discord.Color.dark_red())
+    embed.add_field(name="Alvo", value=str(uid), inline=True)
+    await ctx.send(embed=embed)
 
 # ==================================================================
 # ROTA CRUA
@@ -489,7 +524,16 @@ async def help_cmd(ctx):
     embed.add_field(name="👤 Perfil", value="`!profile <uid>` — todas as infos + avatar (/perfil)", inline=False)
     embed.add_field(name="👥 Grupos", value="`!groups` — grupos (/grupos)", inline=False)
     embed.add_field(name="🎮 Estado", value="`!status <uid>` — sala atual + thumbnail se houver (/rpc/estado)", inline=False)
-    embed.add_field(name="👢 Kick", value="`!kick <uid>` — kick único (/rpc/kick)\n`!kickhold <uid> <duração> [intervalo]` — reenvia enquanto em sala\n`!kickloop <uid> [duração] [intervalo]` — alias de kickhold", inline=False)
+    embed.add_field(
+        name="👢 Kick",
+        value=(
+            "`!kick <uid>` — kick único (/rpc/kick)\n"
+            "`!kickhold <uid> <duração> [intervalo]` — reenvia até o tempo acabar, mesmo se sair\n"
+            "`!kickloop <uid> [duração] [intervalo]` — alias de kickhold\n"
+            "`!kickholdstop <uid>` — cancela kickhold ativo"
+        ),
+        inline=False
+    )
     embed.add_field(name="📡 Rota crua", value="`!route <rota> <uid> [corpo]` (/rpc/rota)", inline=False)
     embed.add_field(name="📦 Raw", value="`!raw /todas` — JSON cru de qualquer rota", inline=False)
     embed.add_field(name="🤖 IA", value="`!code <pedido>` (Groq)", inline=False)
