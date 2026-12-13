@@ -51,7 +51,7 @@ def ok(v):
     return "sucesso" if v is None else v
 
 def okDeep(obj):
-    """Aplica ok() recursivamente."""
+    """Aplica ok() recursivamente em listas e dicts."""
     if obj is None:
         return "sucesso"
     if isinstance(obj, list):
@@ -74,7 +74,6 @@ def get_worker(path: str, params: dict = None, timeout: int = 30):
     except requests.exceptions.Timeout:
         return None, f"Timeout após {timeout}s"
     except Exception as e:
-        # não inclui URL nem corpo, só o tipo/mensagem
         return None, f"Falha de rede: {type(e).__name__}"
 
 def fmt_json(obj, limite=1000):
@@ -192,7 +191,7 @@ async def rooms_map(ctx, map_type: str):
     await ctx.send(embed=embed)
 
 # ==================================================================
-# PERFIL (todas as infos, sem esconder nada)
+# PERFIL
 # ==================================================================
 @bot.command(name='profile', help='Perfil de um jogador (worker /perfil?uin=). Mostra TODAS as infos.')
 async def profile(ctx, uid: str):
@@ -240,7 +239,6 @@ async def profile(ctx, uid: str):
     embed.set_footer(text=f"ret={ok(data.get('ret'))}")
     await ctx.send(embed=embed)
 
-    # JSON cru completo (null já virou "sucesso")
     for b in bloco_seguro(fmt_json(data, 8000), "json", 4):
         await ctx.send(b)
 
@@ -437,7 +435,7 @@ async def route(ctx, route_name: str, uid: str, corpo: int = 0):
     await ctx.send(embed=embed)
 
 # ==================================================================
-# RAW (explícito, não é log automático)
+# RAW
 # ==================================================================
 @bot.command(name='raw', help='JSON cru de uma rota do worker. Uso: !raw /todas')
 async def raw(ctx, *, caminho: str):
@@ -451,7 +449,6 @@ async def raw(ctx, *, caminho: str):
     if r.status_code >= 400:
         await ctx.send(f"⚠️ HTTP {r.status_code}")
     texto = r.text or "(vazio)"
-    # aplica okDeep no JSON, se for JSON
     try:
         texto = json.dumps(okDeep(r.json()), indent=2, ensure_ascii=False)
     except ValueError:
@@ -482,7 +479,7 @@ async def code(ctx, *, prompt: str):
     except Exception as e:
         await enviar_erro(ctx, f"Groq: {e}")
 
-=================================
+# ==================================================================
 # AJUDA
 # ==================================================================
 @bot.command(name='help', help='Mostra todos os comandos.')
@@ -496,7 +493,6 @@ async def help_cmd(ctx):
     embed.add_field(name="📡 Rota crua", value="`!route <rota> <uid> [corpo]` (/rpc/rota)", inline=False)
     embed.add_field(name="📦 Raw", value="`!raw /todas` — JSON cru de qualquer rota", inline=False)
     embed.add_field(name="🤖 IA", value="`!code <pedido>` (Groq)", inline=False)
-    embed.add_field(name="⬛ Efeito", value="`!blackscreen` — embed preto", inline=False)
     embed.set_footer(text="Durações: 30s, 20m, 1h, 20d. null vira 'sucesso'. Sempre adicione '1' antes do UID.")
     await ctx.send(embed=embed)
 
