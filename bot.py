@@ -4,6 +4,8 @@ import requests
 import os
 import json
 import re
+import time
+import asyncio
 from groq import Groq
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -25,7 +27,7 @@ def normalizar_uid(uid: str) -> str:
     return uid
 
 def parse_duracao(s: str) -> int:
-    """Converte '20m', '20d', '1h', '30s' em segundos. Sem sufixo = segundos."""
+    """'20m', '1h', '20d', '30s' → segundos. Sem sufixo = segundos."""
     if s is None or s == "":
         return 0
     s = str(s).strip().lower()
@@ -34,8 +36,7 @@ def parse_duracao(s: str) -> int:
         raise ValueError(f"Duração inválida: `{s}` (use 30s, 20m, 1h, 20d)")
     n = int(m.group(1))
     unidade = m.group(2) or "s"
-    fator = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unidade]
-    return n * fator
+    return n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unidade]
 
 def fmt_duracao(seg: int) -> str:
     if seg <= 0:
@@ -87,13 +88,18 @@ def sala_ou_none(x):
         return x
     return None
 
-def url_avatar(head_id, uin=None):
-    """Tenta montar URL de avatar. O worker não devolve URL pronta; usamos CDN padrão."""
+def url_avatar(head_id):
     if head_id is None:
         return None
-    hid = str(head_id)
-    # padrão mais comum: ak-hwavatar.miniworldgame.com/avatar/<head_id>.png
-    return f"http://ak-hwavatar.miniworldgame.com/avatar/{hid}.png"
+    return f"http://ak-hwavatar.miniworldgame.com/avatar/{head_id}.png"
+
+def esta_em_sala(uid: str):
+    """Consulta /rpc/estado e devolve (em_sala: bool, sala: dict|None, erro: str|None)."""
+    data, erro = get_worker("/rpc/estado", {"uin": uid})
+    if data is None:
+        return False, None, erro
+    sala = sala_ou_none(data.get("sala"))
+    return bool(data.get("emJogo") and sala), sala, None
 
 # ---------------- eventos ----------------
 @bot.event
@@ -101,15 +107,11 @@ async def on_ready():
     print(f'✅ Bot online como {bot.user}')
 
 # ==================================================================
-# MÓDULO 1: SALAS
+# SALAS
 # ==================================================================
 @bot.group(name='rooms', invoke_without_command=True, help='Comandos de salas: all, map <id>')
 async def rooms(ctx):
-    embed = discord.Embed(
-        title="🏠 Comandos de Salas",
-        description="Use `!rooms all` ou `!rooms map <map_type>`",
-        color=discord.Color.blue()
-    )
+    embed = discord.Embed(title="🏠 Comandos de Salas", color=discord.Color.blue())
     embed.add_field(name="!rooms all", value="Lista todas as salas abertas (/todas)", inline=False)
     embed.add_field(name="!rooms map <id>", value="Lista salas de um mapa (/mapa)", inline=False)
     await ctx.send(embed=embed)
@@ -141,7 +143,7 @@ async def rooms_all(ctx):
                 inline=False
             )
         if len(lista) > 10:
-            embed.set_footer(text=f"Mostrando 10 de {len(lista)}. Use !raw /todas para ver tudo.")
+            embed.set_footer(text=f"Mostrando 10 de {len(lista)}. Use !raw /todas.")
     await ctx.send(embed=embed)
 
 @rooms.command(name='map', help='Lista salas de um mapa (worker /mapa?map_type=).')
@@ -173,9 +175,9 @@ async def rooms_map(ctx, map_type: str):
     await ctx.send(embed=embed)
 
 # ==================================================================
-# MÓDULO 2: PERFIL (todas as infos + tentativa de imagem)
+# PERFIL
 # ==================================================================
-@bot.command(name='profile', help='Perfil de um jogador (worker /perfil?uin=). Mostra TODAS as infos.')
+@bot.command(name='profile', help='Perfil de um jogador (worker /perfil?uin=).')
 async def profile(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
@@ -198,13 +200,10 @@ async def profile(ctx, uid: str):
         description=str(data.get("mood") or "Sem status"),
         color=discord.Color.blue()
     )
-
-    # tenta imagem
-    url_img = url_avatar(data.get('head_id'), data.get('uin'))
+    url_img = url_avatar(data.get('head_id'))
     if url_img:
         embed.set_thumbnail(url=url_img)
 
-    # campos principais
     embed.add_field(name="UID", value=f"`{data.get('uin')}`", inline=True)
     embed.add_field(name="Gênero", value=genero, inline=True)
     embed.add_field(name="País", value=str(data.get('country', '?')), inline=True)
@@ -221,16 +220,14 @@ async def profile(ctx, uid: str):
     embed.add_field(name="Device ID", value=f"`{data.get('device_id', '?')}`", inline=False)
     embed.add_field(name="Criado em", value=str(data.get('create_time', '?')), inline=True)
     embed.add_field(name="Custom Skin", value=str(data.get('custom_skin_time', '?')), inline=True)
-    embed.set_footer(text=f"ret={data.get('ret', '?')} | avatar: {url_img or 'sem URL'}")
-
+    embed.set_footer(text=f"ret={data.get('ret', '?')}")
     await ctx.send(embed=embed)
 
-    # JSON cru completo (não perde nada)
     for b in bloco_seguro(fmt_json(data, 8000), "json", 4):
         await ctx.send(b)
 
 # ==================================================================
-# MÓDULO 3: GRUPOS
+# GRUPOS
 # ==================================================================
 @bot.command(name='groups', help='Grupos da conta configurada (worker /grupos).')
 async def groups(ctx):
@@ -265,7 +262,7 @@ async def groups(ctx):
     await ctx.send(embed=embed)
 
 # ==================================================================
-# MÓDULO 4: ESTADO E AÇÕES (com duração de kick)
+# ESTADO
 # ==================================================================
 @bot.command(name='status', help='Em qual sala o jogador está (worker /rpc/estado).')
 async def status(ctx, uid: str):
@@ -301,95 +298,115 @@ async def status(ctx, uid: str):
         embed.set_footer(text=f"code={data.get('code', '?')}")
         await ctx.send(embed=embed)
 
-@bot.command(name='kick', help='Kicka um jogador. Uso: !kick <uid> [duração: 20m, 1h, 20d]')
-async def kick(ctx, uid: str, duracao: str = "0"):
+# ==================================================================
+# AÇÕES — kick simples e kickhold
+# ==================================================================
+@bot.command(name='kick', help='Expulsa o jogador AGORA (worker /rpc/kick). Uso: !kick <uid>')
+async def kick(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
-        seg = parse_duracao(duracao)
     except ValueError as e:
         return await enviar_erro(ctx, e)
-    await ctx.send(f"👢 Enviando kick para `{uid}` (duração: {fmt_duracao(seg)})...")
-    data, erro = get_worker("/rpc/kick", {"alvo": uid, "corpo": seg}, timeout=45)
+    await ctx.send(f"👢 Enviando kick para `{uid}`...")
+    data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=45)
     if data is None:
         return await enviar_erro(ctx, erro)
 
     antes = sala_ou_none(data.get('antes'))
     depois = sala_ou_none(data.get('depois'))
-
     embed = discord.Embed(title="👢 Resultado do Kick", color=discord.Color.red())
     embed.add_field(name="Enviado", value=f"```json\n{fmt_json(data.get('enviado'), 500)}\n```", inline=False)
-    embed.add_field(name="Duração", value=fmt_duracao(seg), inline=True)
     embed.add_field(name="Mudou?", value="Sim" if data.get('mudou') else "Não", inline=True)
-    embed.add_field(name="Antes", value=f"Em sala: {antes.get('roomname')}" if antes else "Fora (ou parse falhou)", inline=True)
+    embed.add_field(name="Antes", value=f"Em sala: {antes.get('roomname')}" if antes else "Fora", inline=True)
     embed.add_field(name="Depois", value=f"Em sala: {depois.get('roomname')}" if depois else "Fora", inline=True)
     embed.add_field(name="Resposta crua", value=f"```json\n{fmt_json(data.get('resposta'), 900)}\n```", inline=False)
     await ctx.send(embed=embed)
 
-@bot.command(name='kickloop', help='Repete kick N vezes. Uso: !kickloop <uid> [vezes] [duração]')
-async def kickloop(ctx, uid: str, times: int = 5, duracao: str = "0"):
-    try:
-        uid = normalizar_uid(uid)
-        seg = parse_duracao(duracao)
-    except ValueError as e:
-        return await enviar_erro(ctx, e)
-    times = max(1, min(times, 30))
-    await ctx.send(f"🔄 Loop de kick em `{uid}` por {times}x (duração: {fmt_duracao(seg)})...")
-    # o worker /rpc/loop não aceita 'corpo' hoje; usamos /rpc/rota em loop aqui
-    # para respeitar a duração, chamamos /rpc/rota repetidamente do bot
-    rodadas = []
-    saiu = False
+async def _kickhold(ctx, uid: str, duracao_s: int, intervalo_s: int = 5):
+    """Reenvia kick a cada intervalo_s ENQUANTO o alvo estiver em sala, até duracao_s."""
+    if duracao_s <= 0:
+        return await enviar_erro(ctx, "Duração precisa ser > 0 (ex.: 20m, 1h).")
+    inicio = time.monotonic()
+    rodadas = 0
     saiu_em = None
-    sala_ini = None
-    try:
-        ini = get_worker("/rpc/estado", {"uin": uid})
-        if ini[0]:
-            sala_ini = sala_ou_none(ini[0].get("sala"))
-        for i in range(1, times + 1):
-            r, er = get_worker("/rpc/rota", {"rota": "gm.kick", "alvo": uid, "corpo": seg}, timeout=45)
-            if r is None:
-                rodadas.append({"n": i, "erro": er})
-                break
-            rodadas.append({"n": i, "resposta": r.get("resposta"), "enviado": r.get("enviado")})
-            est = get_worker("/rpc/estado", {"uin": uid})
-            atual = sala_ou_none(est[0].get("sala")) if est[0] else None
-            if sala_ini and not atual and saiu_em is None:
-                saiu_em = i
-                saiu = True
-                break
-            if i < times:
-                import time
-                time.sleep(1)
-    except Exception as e:
-        return await enviar_erro(ctx, str(e))
+    erro_count = 0
 
-    embed = discord.Embed(title="🔄 Loop finalizado", color=discord.Color.orange())
-    embed.add_field(name="Alvo", value=str(uid), inline=True)
-    embed.add_field(name="Duração", value=fmt_duracao(seg), inline=True)
-    embed.add_field(name="Rodadas", value=str(len(rodadas)), inline=True)
-    embed.add_field(name="Saiu?", value="Sim" if saiu else "Não", inline=True)
-    embed.add_field(name="Saiu em", value=str(saiu_em if saiu_em is not None else '?'), inline=True)
-    embed.add_field(name="Sala inicial", value=str(sala_ini.get('roomname')) if sala_ini else "Fora", inline=True)
-
-    if rodadas:
-        resumo = "\n".join(
-            f"#{r.get('n')}: {'erro ' + str(r.get('erro')) if r.get('erro') else 'ok'}"
-            for r in rodadas[:15]
+    em_sala, sala, erro = esta_em_sala(uid)
+    if erro:
+        return await enviar_erro(ctx, f"Não consegui consultar estado: {erro}")
+    if not em_sala:
+        embed = discord.Embed(
+            title="ℹ️ Alvo já está fora de sala",
+            description=f"`{uid}` não está em nenhuma sala. Nada a fazer.",
+            color=discord.Color.greyple()
         )
-        embed.add_field(name="Rodadas (resumo)", value=f"```{resumo}```", inline=False)
+        return await ctx.send(embed=embed)
 
+    await ctx.send(
+        f"🔁 Kickhold em `{uid}` por até **{fmt_duracao(duracao_s)}** "
+        f"(reenvio a cada {intervalo_s}s, para quando sair).\n"
+        f"Sala inicial: **{sala.get('roomname', '?')}**"
+    )
+
+    while True:
+        if time.monotonic() - inicio >= duracao_s:
+            break
+        rodadas += 1
+        data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=45)
+        if data is None:
+            erro_count += 1
+            if erro_count >= 3:
+                await ctx.send(f"⚠️ 3 erros seguidos, parando. Último: {erro}")
+                break
+            await asyncio.sleep(intervalo_s)
+            continue
+        erro_count = 0
+
+        depois = sala_ou_none(data.get('depois'))
+        if not depois:
+            saiu_em = rodadas
+            break
+        await asyncio.sleep(intervalo_s)
+
+    embed = discord.Embed(title="🔁 Kickhold finalizado", color=discord.Color.orange())
+    embed.add_field(name="Alvo", value=str(uid), inline=True)
+    embed.add_field(name="Duração limite", value=fmt_duracao(duracao_s), inline=True)
+    embed.add_field(name="Reenvios", value=str(rodadas), inline=True)
+    embed.add_field(name="Saiu?", value="Sim" if saiu_em else "Não (limite atingido)", inline=True)
+    embed.add_field(name="Saiu no reenvio", value=str(saiu_em or '—'), inline=True)
     await ctx.send(embed=embed)
-    for b in bloco_seguro(fmt_json({"rodadas": rodadas, "saiu": saiu, "saiuEm": saiu_em}, 8000), "json", 4):
-        await ctx.send(b)
 
-@bot.command(name='route', help='Envia uma rota crua. Uso: !route <rota> <uid> [duração]')
-async def route(ctx, route_name: str, uid: str, duracao: str = "0"):
+@bot.command(name='kickhold', help='Reenvia kick enquanto o alvo estiver em sala. Uso: !kickhold <uid> <duração> [intervalo]')
+async def kickhold(ctx, uid: str, duracao: str, intervalo: int = 5):
     try:
         uid = normalizar_uid(uid)
         seg = parse_duracao(duracao)
+        intervalo = max(1, min(intervalo, 60))
     except ValueError as e:
         return await enviar_erro(ctx, e)
-    await ctx.send(f"📡 Enviando rota `{route_name}` para `{uid}` (corpo: {fmt_duracao(seg)})...")
-    data, erro = get_worker("/rpc/rota", {"rota": route_name, "alvo": uid, "corpo": seg}, timeout=45)
+    await _kickhold(ctx, uid, seg, intervalo)
+
+@bot.command(name='kickloop', help='Alias de !kickhold. Uso: !kickloop <uid> <duração> [intervalo]')
+async def kickloop(ctx, uid: str, duracao: str = "1m", intervalo: int = 5):
+    try:
+        uid = normalizar_uid(uid)
+        seg = parse_duracao(duracao)
+        intervalo = max(1, min(intervalo, 60))
+    except ValueError as e:
+        return await enviar_erro(ctx, e)
+    await _kickhold(ctx, uid, seg, intervalo)
+
+# ==================================================================
+# ROTA CRUA
+# ==================================================================
+@bot.command(name='route', help='Envia rota crua (worker /rpc/rota). Uso: !route <rota> <uid> [corpo]')
+async def route(ctx, route_name: str, uid: str, corpo: int = 0):
+    try:
+        uid = normalizar_uid(uid)
+    except ValueError as e:
+        return await enviar_erro(ctx, e)
+    await ctx.send(f"📡 Enviando rota `{route_name}` para `{uid}` (corpo={corpo})...")
+    data, erro = get_worker("/rpc/rota", {"rota": route_name, "alvo": uid, "corpo": corpo}, timeout=45)
     if data is None:
         return await enviar_erro(ctx, erro)
     embed = discord.Embed(title="📡 Resposta da rota", color=discord.Color.blurple())
@@ -398,9 +415,9 @@ async def route(ctx, route_name: str, uid: str, duracao: str = "0"):
     await ctx.send(embed=embed)
 
 # ==================================================================
-# MÓDULO 5: RAW
+# RAW
 # ==================================================================
-@bot.command(name='raw', help='Mostra o JSON cru de uma rota do worker. Uso: !raw /todas ou !raw /perfil?uin=123')
+@bot.command(name='raw', help='JSON cru de uma rota do worker. Uso: !raw /todas')
 async def raw(ctx, *, caminho: str):
     if not caminho.startswith("/"):
         caminho = "/" + caminho
@@ -411,12 +428,11 @@ async def raw(ctx, *, caminho: str):
         return await enviar_erro(ctx, str(e))
     if r.status_code >= 400:
         await ctx.send(f"⚠️ HTTP {r.status_code}")
-    texto = r.text or "(vazio)"
-    for b in bloco_seguro(texto, "json", 5):
+    for b in bloco_seguro(r.text or "(vazio)", "json", 5):
         await ctx.send(b)
 
 # ==================================================================
-# MÓDULO 6: IA (GROQ)
+# IA
 # ==================================================================
 @bot.command(name='code', help='Gera código com IA (Groq). Uso: !code <pedido>')
 async def code(ctx, *, prompt: str):
@@ -444,19 +460,23 @@ async def code(ctx, *, prompt: str):
 @bot.command(name='help', help='Mostra todos os comandos.')
 async def help_cmd(ctx):
     embed = discord.Embed(title="📋 Comandos do Bot", color=discord.Color.gold())
-    embed.add_field(name="🏠 Salas", value="`!rooms all` (/todas)\n`!rooms map <id>` (/mapa)", inline=False)
-    embed.add_field(name="👤 Perfil", value="`!profile <uid>` (/perfil) — mostra tudo + tenta avatar", inline=False)
-    embed.add_field(name="👥 Grupos", value="`!groups` (/grupos)", inline=False)
-    embed.add_field(name="🎮 Estado", value="`!status <uid>` (/rpc/estado)", inline=False)
+    embed.add_field(name="🏠 Salas", value="`!rooms all`\n`!rooms map <id>`", inline=False)
+    embed.add_field(name="👤 Perfil", value="`!profile <uid>` — tudo + avatar", inline=False)
+    embed.add_field(name="👥 Grupos", value="`!groups`", inline=False)
+    embed.add_field(name="🎮 Estado", value="`!status <uid>`", inline=False)
     embed.add_field(
-        name="👢 Ações",
-        value="`!kick <uid> [20m|1h|20d]` (/rpc/kick com duração)\n`!kickloop <uid> [vezes] [20m|1h|20d]`",
+        name="👢 Kick",
+        value=(
+            "`!kick <uid>` — expulsa agora (1 envio)\n"
+            "`!kickhold <uid> <duração> [intervalo]` — reenvia enquanto estiver em sala\n"
+            "`!kickloop <uid> [duração] [intervalo]` — alias de kickhold"
+        ),
         inline=False
     )
-    embed.add_field(name="📡 Rota crua", value="`!route <rota> <uid> [duração]` (/rpc/rota)", inline=False)
-    embed.add_field(name="📦 Raw", value="`!raw /todas` — JSON cru de qualquer rota", inline=False)
-    embed.add_field(name="🤖 IA", value="`!code <pedido>` (Groq)", inline=False)
-    embed.set_footer(text="Durações: 30s, 20m, 1h, 20d. Sem sufixo = segundos. Sempre adicione '1' antes do UID.")
+    embed.add_field(name="📡 Rota crua", value="`!route <rota> <uid> [corpo]`", inline=False)
+    embed.add_field(name="📦 Raw", value="`!raw /todas`", inline=False)
+    embed.add_field(name="🤖 IA", value="`!code <pedido>`", inline=False)
+    embed.set_footer(text="Durações: 30s, 20m, 1h, 20d. O gm.kick é instantâneo; kickhold reenvia.")
     await ctx.send(embed=embed)
 
 bot.run(DISCORD_TOKEN)
