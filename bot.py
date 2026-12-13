@@ -17,8 +17,42 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 groq_client = Groq(api_key=GROQ_KEY) if GROQ_KEY else None
 
+# ================== SISTEMA DE DONO ==================
+# UIDs de jogo autorizados (você coloca os seus aqui)
+DONOS_JOGO = set()
+
+# Vínculo Discord <-> UID de jogo: {discord_user_id: uid_jogo}
+VINCULOS = {}
+
 # kickholds ativos: uid -> task
 KICKHOLDS = {}
+
+def eh_dono(ctx) -> bool:
+    """Retorna True se o autor do comando está vinculado a um UID autorizado."""
+    uid_jogo = VINCULOS.get(ctx.author.id)
+    return uid_jogo is not None and uid_jogo in DONOS_JOGO
+
+@bot.check
+async def check_dono(ctx):
+    """Check global: roda antes de todo comando. Recusa se não for dono."""
+    # !help fica livre para todos
+    if ctx.command and ctx.command.name == "help":
+        return True
+    # !escolhidos é o comando de registro; se a lista estiver vazia, deixa passar
+    # para o primeiro dono se registrar.
+    if ctx.command and ctx.command.name == "escolhidos":
+        if not DONOS_JOGO:
+            return True
+        return eh_dono(ctx)
+    if not eh_dono(ctx):
+        embed = discord.Embed(
+            title="🚫 Sem permissão",
+            description="Você não está na lista de donos. Use `!escolhidos <uid_do_jogo>` se for o dono.",
+            color=discord.Color.red()
+        )
+        await ctx.send(embed=embed)
+        return False
+    return True
 
 # ---------------- utilidades ----------------
 def normalizar_uid(uid: str) -> str:
@@ -117,6 +151,80 @@ def esta_em_sala(uid: str):
 @bot.event
 async def on_ready():
     print(f'✅ Bot online como {bot.user}')
+
+# ==================================================================
+# DONO — registro
+# ==================================================================
+@bot.command(name='escolhidos', help='Registra/lista/remove donos do bot. Uso: !escolhidos [uid] | !escolhidos remover <uid> | !escolhidos lista')
+async def escolhidos(ctx, acao: str = None, uid: str = None):
+    # Sem argumento: se lista vazia, só avisa; se não, mostra a lista (só dono vê)
+    if acao is None:
+        if not DONOS_JOGO:
+            embed = discord.Embed(
+                title="👑 Nenhum dono registrado ainda",
+                description="Use `!escolhidos <uid_do_jogo>` para registrar o primeiro dono.",
+                color=discord.Color.gold()
+            )
+            return await ctx.send(embed=embed)
+        if not eh_dono(ctx):
+            return await enviar_erro(ctx, "Você não é dono. Não posso mostrar a lista.")
+        embed = discord.Embed(title="👑 Donos registrados", color=discord.Color.gold())
+        for u in sorted(DONOS_JOGO):
+            embed.add_field(name=f"UID `{u}`", value="autorizado", inline=True)
+        embed.set_footer(text=f"Total: {len(DONOS_JOGO)}")
+        return await ctx.send(embed=embed)
+
+    # !escolhidos remover <uid>
+    if acao.lower() == "remover":
+        if not eh_dono(ctx):
+            return await enviar_erro(ctx, "Só donos podem remover donos.")
+        if not uid:
+            return await enviar_erro(ctx, "Uso: `!escolhidos remover <uid>`")
+        try:
+            uid = normalizar_uid(uid)
+        except ValueError as e:
+            return await enviar_erro(ctx, e)
+        if uid not in DONOS_JOGO:
+            return await enviar_erro(ctx, f"`{uid}` não está na lista de donos.")
+        DONOS_JOGO.discard(uid)
+        # remove vínculos que apontem para esse uid
+        for did, u in list(VINCULOS.items()):
+            if u == uid:
+                VINCULOS.pop(did, None)
+        embed = discord.Embed(title="🗑️ Dono removido", color=discord.Color.dark_red())
+        embed.add_field(name="UID", value=f"`{uid}`", inline=True)
+        return await ctx.send(embed=embed)
+
+    # !escolhidos lista
+    if acao.lower() == "lista":
+        if not eh_dono(ctx):
+            return await enviar_erro(ctx, "Só donos podem ver a lista.")
+        embed = discord.Embed(title="👑 Donos registrados", color=discord.Color.gold())
+        for u in sorted(DONOS_JOGO):
+            embed.add_field(name=f"UID `{u}`", value="autorizado", inline=True)
+        embed.set_footer(text=f"Total: {len(DONOS_JOGO)}")
+        return await ctx.send(embed=embed)
+
+    # !escolhidos <uid> — registro
+    # Se lista vazia, qualquer um pode registrar o primeiro (bootstrap).
+    # Se não vazia, só dono pode adicionar.
+    if DONOS_JOGO and not eh_dono(ctx):
+        return await enviar_erro(ctx, "Só donos podem adicionar novos donos.")
+
+    # o argumento pode ser "escolhidos <uid>" -> acao é o uid
+    candidato = acao
+    try:
+        candidato = normalizar_uid(candidato)
+    except ValueError as e:
+        return await enviar_erro(ctx, e)
+
+    DONOS_JOGO.add(candidato)
+    VINCULOS[ctx.author.id] = candidato
+    embed = discord.Embed(title="👑 Dono registrado", color=discord.Color.gold())
+    embed.add_field(name="UID de jogo", value=f"`{candidato}`", inline=True)
+    embed.add_field(name="Discord", value=ctx.author.mention, inline=True)
+    embed.set_footer(text="Agora só quem está vinculado a um UID da lista pode usar os comandos.")
+    await ctx.send(embed=embed)
 
 # ==================================================================
 # SALAS
@@ -354,6 +462,7 @@ async def _kickhold_task(ctx, uid: str, duracao_s: int, intervalo_s: int):
     kicks_em_sala = 0
     ultima_sala = None
     erro_count = 0
+    cancelado = False
 
     try:
         while True:
@@ -393,9 +502,16 @@ async def _kickhold_task(ctx, uid: str, duracao_s: int, intervalo_s: int):
 
             await asyncio.sleep(intervalo_s)
 
+    except asyncio.CancelledError:
+        cancelado = True
+        raise
+
     finally:
         KICKHOLDS.pop(uid, None)
-        embed = discord.Embed(title="🔁 Kickhold finalizado", color=discord.Color.orange())
+        embed = discord.Embed(
+            title="🔁 Kickhold cancelado" if cancelado else "🔁 Kickhold finalizado",
+            color=discord.Color.dark_red() if cancelado else discord.Color.orange()
+        )
         embed.add_field(name="Alvo", value=str(uid), inline=True)
         embed.add_field(name="Duração limite", value=fmt_duracao(duracao_s), inline=True)
         embed.add_field(name="Rodadas", value=str(rodadas), inline=True)
@@ -426,7 +542,8 @@ async def kickhold(ctx, uid: str, duracao: str, intervalo: int = 5):
     await ctx.send(
         f"🔁 Kickhold em `{uid}` por até **{fmt_duracao(seg)}** (intervalo {intervalo}s).\n"
         f"Vou kickar sempre que ele estiver em sala — se sair e entrar em outra, kicko de novo.\n"
-        f"Sala inicial: **{ok(sala_inicial)}**"
+        f"Sala inicial: **{ok(sala_inicial)}**\n"
+        f"Para cancelar: `!kickholdstop {uid}`"
     )
 
     task = asyncio.create_task(_kickhold_task(ctx, uid, seg, intervalo))
@@ -442,11 +559,14 @@ async def kickholdstop(ctx, uid: str):
         uid = normalizar_uid(uid)
     except ValueError as e:
         return await enviar_erro(ctx, e)
+
     task = KICKHOLDS.get(uid)
     if not task:
         return await enviar_erro(ctx, f"Nenhum kickhold ativo para `{uid}`.")
+
     task.cancel()
     KICKHOLDS.pop(uid, None)
+
     embed = discord.Embed(title="🛑 Kickhold cancelado", color=discord.Color.dark_red())
     embed.add_field(name="Alvo", value=str(uid), inline=True)
     await ctx.send(embed=embed)
@@ -520,6 +640,7 @@ async def code(ctx, *, prompt: str):
 @bot.command(name='help', help='Mostra todos os comandos.')
 async def help_cmd(ctx):
     embed = discord.Embed(title="📋 Comandos do Bot", color=discord.Color.gold())
+    embed.add_field(name="👑 Dono", value="`!escolhidos <uid>` — registra dono\n`!escolhidos lista` — lista donos\n`!escolhidos remover <uid>` — remove dono", inline=False)
     embed.add_field(name="🏠 Salas", value="`!rooms all` — todas as salas (/todas)\n`!rooms map <id>` — salas de um mapa (/mapa)", inline=False)
     embed.add_field(name="👤 Perfil", value="`!profile <uid>` — todas as infos + avatar (/perfil)", inline=False)
     embed.add_field(name="👥 Grupos", value="`!groups` — grupos (/grupos)", inline=False)
@@ -537,7 +658,7 @@ async def help_cmd(ctx):
     embed.add_field(name="📡 Rota crua", value="`!route <rota> <uid> [corpo]` (/rpc/rota)", inline=False)
     embed.add_field(name="📦 Raw", value="`!raw /todas` — JSON cru de qualquer rota", inline=False)
     embed.add_field(name="🤖 IA", value="`!code <pedido>` (Groq)", inline=False)
-    embed.set_footer(text="Durações: 30s, 20m, 1h, 20d. null vira 'sucesso'. Sempre adicione '1' antes do UID.")
+    embed.set_footer(text="Só donos usam os comandos. null vira 'sucesso'. Sempre adicione '1' antes do UID.")
     await ctx.send(embed=embed)
 
 bot.run(DISCORD_TOKEN)
