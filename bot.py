@@ -27,7 +27,6 @@ def normalizar_uid(uid: str) -> str:
     return uid
 
 def parse_duracao(s: str) -> int:
-    """'20m', '1h', '20d', '30s' → segundos. Sem sufixo = segundos."""
     if s is None or s == "":
         return 0
     s = str(s).strip().lower()
@@ -35,8 +34,7 @@ def parse_duracao(s: str) -> int:
     if not m:
         raise ValueError(f"Duração inválida: `{s}` (use 30s, 20m, 1h, 20d)")
     n = int(m.group(1))
-    unidade = m.group(2) or "s"
-    return n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unidade]
+    return n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2) or "s"]
 
 def fmt_duracao(seg: int) -> str:
     if seg <= 0:
@@ -48,24 +46,40 @@ def fmt_duracao(seg: int) -> str:
             partes.append(f"{q}{nome}")
     return " ".join(partes) or "0s"
 
+def ok(v):
+    """null/None → 'sucesso'."""
+    return "sucesso" if v is None else v
+
+def okDeep(obj):
+    """Aplica ok() recursivamente."""
+    if obj is None:
+        return "sucesso"
+    if isinstance(obj, list):
+        return [okDeep(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: okDeep(v) for k, v in obj.items()}
+    return obj
+
 def get_worker(path: str, params: dict = None, timeout: int = 30):
+    """GET no worker. Não ecoa URL nem corpo cru em caso de erro."""
     try:
         r = requests.get(f"{WORKER_URL}{path}", params=params or {}, timeout=timeout)
         try:
             data = r.json()
         except ValueError:
-            return None, f"HTTP {r.status_code} — resposta não é JSON: {r.text[:200]}"
+            return None, f"HTTP {r.status_code} — resposta não é JSON"
         if isinstance(data, dict) and data.get("erro"):
             return data, data["erro"]
         return data, None
     except requests.exceptions.Timeout:
-        return None, f"Timeout após {timeout}s (a ação pode ter sido enviada mesmo assim)"
+        return None, f"Timeout após {timeout}s"
     except Exception as e:
-        return None, str(e)
+        # não inclui URL nem corpo, só o tipo/mensagem
+        return None, f"Falha de rede: {type(e).__name__}"
 
 def fmt_json(obj, limite=1000):
     try:
-        s = json.dumps(obj, indent=2, ensure_ascii=False)
+        s = json.dumps(okDeep(obj), indent=2, ensure_ascii=False)
     except Exception:
         s = str(obj)
     return s if len(s) <= limite else s[:limite] + "\n... (cortado)"
@@ -89,12 +103,11 @@ def sala_ou_none(x):
     return None
 
 def url_avatar(head_id):
-    if head_id is None:
+    if head_id is None or head_id == "sucesso":
         return None
     return f"http://ak-hwavatar.miniworldgame.com/avatar/{head_id}.png"
 
 def esta_em_sala(uid: str):
-    """Consulta /rpc/estado e devolve (em_sala: bool, sala: dict|None, erro: str|None)."""
     data, erro = get_worker("/rpc/estado", {"uin": uid})
     if data is None:
         return False, None, erro
@@ -124,7 +137,7 @@ async def rooms_all(ctx):
         return await enviar_erro(ctx, erro)
     lista = data.get("list") or []
     embed = discord.Embed(
-        title=f"🏠 Salas abertas ({data.get('count', len(lista))})",
+        title=f"🏠 Salas abertas ({ok(data.get('count'))})",
         color=discord.Color.green()
     )
     if not lista:
@@ -133,12 +146,14 @@ async def rooms_all(ctx):
         for s in lista[:10]:
             if not isinstance(s, dict):
                 continue
+            thumb = s.get('thumbnail') or s.get('cover')
             embed.add_field(
-                name=str(s.get('room_name') or 'Sem nome'),
+                name=str(ok(s.get('room_name')) or 'Sem nome'),
                 value=(
-                    f"Dono: **{s.get('uname', '?')}** (`{s.get('uin', '?')}`)\n"
-                    f"Jogadores: **{s.get('cur_count', '?')}/{s.get('max_count', '?')}**\n"
-                    f"Mapa: `{s.get('map_type', '?')}` | IP: `{s.get('room_ip', '?')}`"
+                    f"Dono: **{ok(s.get('uname'))}** (`{ok(s.get('uin'))}`)\n"
+                    f"Jogadores: **{ok(s.get('cur_count'))}/{ok(s.get('max_count'))}**\n"
+                    f"Mapa: `{ok(s.get('map_type'))}` | IP: `{ok(s.get('room_ip'))}`\n"
+                    f"Thumbnail: {'sim' if thumb else 'sucesso'}"
                 ),
                 inline=False
             )
@@ -154,30 +169,32 @@ async def rooms_map(ctx, map_type: str):
         return await enviar_erro(ctx, erro)
     lista = data.get("roomlist") or []
     embed = discord.Embed(
-        title=f"🗺️ Salas do mapa {map_type} ({data.get('count', len(lista))})",
+        title=f"🗺️ Salas do mapa {map_type} ({ok(data.get('count'))})",
         color=discord.Color.green()
     )
     if not lista:
-        embed.description = str(data.get("aviso") or "Nenhuma sala encontrada.")
+        embed.description = str(ok(data.get("aviso")) or "Nenhuma sala encontrada.")
     else:
         for s in lista[:10]:
             if not isinstance(s, dict):
                 continue
+            thumb = s.get('thumbnail') or s.get('cover')
             embed.add_field(
-                name=str(s.get('room_name') or 'Sem nome'),
+                name=str(ok(s.get('room_name')) or 'Sem nome'),
                 value=(
-                    f"Dono: **{s.get('uname', '?')}** (`{s.get('uin', '?')}`)\n"
-                    f"Jogadores: **{s.get('cur_count', '?')}/{s.get('max_count', '?')}**\n"
-                    f"IP: `{s.get('room_ip', '?')}` | Porta: `{s.get('room_port', '?')}`"
+                    f"Dono: **{ok(s.get('uname'))}** (`{ok(s.get('uin'))}`)\n"
+                    f"Jogadores: **{ok(s.get('cur_count'))}/{ok(s.get('max_count'))}**\n"
+                    f"IP: `{ok(s.get('room_ip'))}` | Porta: `{ok(s.get('room_port'))}`\n"
+                    f"Thumbnail: {'sim' if thumb else 'sucesso'}"
                 ),
                 inline=False
             )
     await ctx.send(embed=embed)
 
 # ==================================================================
-# PERFIL
+# PERFIL (todas as infos, sem esconder nada)
 # ==================================================================
-@bot.command(name='profile', help='Perfil de um jogador (worker /perfil?uin=).')
+@bot.command(name='profile', help='Perfil de um jogador (worker /perfil?uin=). Mostra TODAS as infos.')
 async def profile(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
@@ -196,33 +213,34 @@ async def profile(ctx, uid: str):
     genero = {1: "Masculino", 2: "Feminino"}.get(g, "Outro")
 
     embed = discord.Embed(
-        title=f"👤 {data.get('nick', 'Desconhecido')}",
-        description=str(data.get("mood") or "Sem status"),
+        title=f"👤 {ok(data.get('nick'))}",
+        description=str(ok(data.get("mood")) or "Sem status"),
         color=discord.Color.blue()
     )
     url_img = url_avatar(data.get('head_id'))
     if url_img:
         embed.set_thumbnail(url=url_img)
 
-    embed.add_field(name="UID", value=f"`{data.get('uin')}`", inline=True)
+    embed.add_field(name="UID", value=f"`{ok(data.get('uin'))}`", inline=True)
     embed.add_field(name="Gênero", value=genero, inline=True)
-    embed.add_field(name="País", value=str(data.get('country', '?')), inline=True)
-    embed.add_field(name="Idioma", value=str(data.get('lang', '?')), inline=True)
-    embed.add_field(name="Mostrar país", value=str(data.get('show_country', '?')), inline=True)
-    embed.add_field(name="VIP", value=f"Nível {data.get('vip_level', 0)}", inline=True)
-    embed.add_field(name="Popularidade", value=str(data.get('popularity', '?')), inline=True)
-    embed.add_field(name="Permissão", value=str(data.get('permission', '?')), inline=True)
-    embed.add_field(name="Modelo", value=str(data.get('model', '?')), inline=True)
-    embed.add_field(name="Skin ID", value=str(data.get('skin_id', '?')), inline=True)
-    embed.add_field(name="Head ID", value=str(data.get('head_id', '?')), inline=True)
-    embed.add_field(name="Head Frame", value=str(data.get('head_frame_id', '?')), inline=True)
-    embed.add_field(name="Mood Icon", value=str(data.get('mood_icon', '?')), inline=True)
-    embed.add_field(name="Device ID", value=f"`{data.get('device_id', '?')}`", inline=False)
-    embed.add_field(name="Criado em", value=str(data.get('create_time', '?')), inline=True)
-    embed.add_field(name="Custom Skin", value=str(data.get('custom_skin_time', '?')), inline=True)
-    embed.set_footer(text=f"ret={data.get('ret', '?')}")
+    embed.add_field(name="País", value=str(ok(data.get('country'))), inline=True)
+    embed.add_field(name="Idioma", value=str(ok(data.get('lang'))), inline=True)
+    embed.add_field(name="Mostrar país", value=str(ok(data.get('show_country'))), inline=True)
+    embed.add_field(name="VIP", value=f"Nível {ok(data.get('vip_level'))}", inline=True)
+    embed.add_field(name="Popularidade", value=str(ok(data.get('popularity'))), inline=True)
+    embed.add_field(name="Permissão", value=str(ok(data.get('permission'))), inline=True)
+    embed.add_field(name="Modelo", value=str(ok(data.get('model'))), inline=True)
+    embed.add_field(name="Skin ID", value=str(ok(data.get('skin_id'))), inline=True)
+    embed.add_field(name="Head ID", value=str(ok(data.get('head_id'))), inline=True)
+    embed.add_field(name="Head Frame", value=str(ok(data.get('head_frame_id'))), inline=True)
+    embed.add_field(name="Mood Icon", value=str(ok(data.get('mood_icon'))), inline=True)
+    embed.add_field(name="Device ID", value=f"`{ok(data.get('device_id'))}`", inline=False)
+    embed.add_field(name="Criado em", value=str(ok(data.get('create_time'))), inline=True)
+    embed.add_field(name="Custom Skin", value=str(ok(data.get('custom_skin_time'))), inline=True)
+    embed.set_footer(text=f"ret={ok(data.get('ret'))}")
     await ctx.send(embed=embed)
 
+    # JSON cru completo (null já virou "sucesso")
     for b in bloco_seguro(fmt_json(data, 8000), "json", 4):
         await ctx.send(b)
 
@@ -237,7 +255,7 @@ async def groups(ctx):
         return await enviar_erro(ctx, erro)
     lista = data.get("data") or []
     embed = discord.Embed(
-        title=f"👥 Grupos ({data.get('count', len(lista))})",
+        title=f"👥 Grupos ({ok(data.get('count'))})",
         color=discord.Color.purple()
     )
     if not lista:
@@ -246,10 +264,10 @@ async def groups(ctx):
         for g in lista[:5]:
             if not isinstance(g, dict):
                 continue
-            nome = g.get('group_name') or g.get('name') or 'Sem nome'
-            gid = g.get('group_id') or g.get('id') or '?'
-            membros = g.get('members_num') or g.get('member_count') or '?'
-            dono = g.get('owner_uin') or g.get('owner') or '?'
+            nome = ok(g.get('group_name') or g.get('name')) or 'Sem nome'
+            gid = ok(g.get('group_id') or g.get('id'))
+            membros = ok(g.get('members_num') or g.get('member_count'))
+            dono = ok(g.get('owner_uin') or g.get('owner'))
             embed.add_field(
                 name=str(nome),
                 value=f"ID: `{gid}`\nMembros: {membros}\nDono: `{dono}`",
@@ -258,13 +276,13 @@ async def groups(ctx):
     setting = data.get("setting") or {}
     if setting:
         embed.add_field(name="Setting", value=f"```json\n{fmt_json(setting, 900)}\n```", inline=False)
-    embed.set_footer(text=f"ret={data.get('ret', '?')}")
+    embed.set_footer(text=f"ret={ok(data.get('ret'))}")
     await ctx.send(embed=embed)
 
 # ==================================================================
 # ESTADO
 # ==================================================================
-@bot.command(name='status', help='Em qual sala o jogador está (worker /rpc/estado).')
+@bot.command(name='status', help='Em qual sala o jogador está (worker /rpc/estado). Tenta mostrar thumbnail.')
 async def status(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
@@ -278,30 +296,36 @@ async def status(ctx, uid: str):
     sala = sala_ou_none(data.get("sala"))
     if data.get("emJogo") and sala:
         embed = discord.Embed(title="🟢 Em jogo", color=discord.Color.green())
-        embed.add_field(name="Nick", value=str(data.get('nick') or '?'), inline=True)
-        embed.add_field(name="Sala", value=str(sala.get('roomname', '?')), inline=True)
-        embed.add_field(name="Room ID", value=str(sala.get('roomID', '?')), inline=True)
-        embed.add_field(name="Jogadores", value=f"{sala.get('curPlayerNum', '?')}/{sala.get('maxPlayerNum', '?')}", inline=True)
+        thumb = sala.get('thumbnail') or data.get('thumbnail')
+        if thumb and thumb != "sucesso":
+            embed.set_image(url=thumb)
+            rodape = "thumbnail: carregada"
+        else:
+            rodape = "thumbnail: worker não devolveu"
+        embed.add_field(name="Nick", value=str(ok(data.get('nick'))), inline=True)
+        embed.add_field(name="Sala", value=str(ok(sala.get('roomname'))), inline=True)
+        embed.add_field(name="Room ID", value=str(ok(sala.get('roomID'))), inline=True)
+        embed.add_field(name="Jogadores", value=f"{ok(sala.get('curPlayerNum'))}/{ok(sala.get('maxPlayerNum'))}", inline=True)
         embed.add_field(name="Host?", value="Sim" if sala.get('isHost') else "Não", inline=True)
-        embed.add_field(name="Host Type", value=str(sala.get('hostType', '?')), inline=True)
-        embed.add_field(name="Room Type", value=str(sala.get('roomtype', '?')), inline=True)
-        embed.add_field(name="Room Label", value=str(sala.get('roomlabel', '?')), inline=True)
-        embed.add_field(name="Team Mode", value=str(sala.get('teamMode', '?')), inline=True)
-        embed.set_footer(text=f"code={data.get('code', '?')}")
+        embed.add_field(name="Host Type", value=str(ok(sala.get('hostType'))), inline=True)
+        embed.add_field(name="Room Type", value=str(ok(sala.get('roomtype'))), inline=True)
+        embed.add_field(name="Room Label", value=str(ok(sala.get('roomlabel'))), inline=True)
+        embed.add_field(name="Team Mode", value=str(ok(sala.get('teamMode'))), inline=True)
+        embed.set_footer(text=f"code={ok(data.get('code'))} | {rodape}")
         await ctx.send(embed=embed)
         for b in bloco_seguro(fmt_json(data.get('statusinfo'), 4000), "json", 3):
             await ctx.send(b)
     else:
         embed = discord.Embed(title="🔴 Fora de sala", color=discord.Color.red())
-        embed.add_field(name="Nick", value=str(data.get('nick') or '?'), inline=True)
-        embed.add_field(name="emJogo", value=str(data.get('emJogo', '?')), inline=True)
-        embed.set_footer(text=f"code={data.get('code', '?')}")
+        embed.add_field(name="Nick", value=str(ok(data.get('nick'))), inline=True)
+        embed.add_field(name="emJogo", value=str(ok(data.get('emJogo'))), inline=True)
+        embed.set_footer(text=f"code={ok(data.get('code'))}")
         await ctx.send(embed=embed)
 
 # ==================================================================
-# AÇÕES — kick simples e kickhold
+# AÇÕES — kick e kickhold
 # ==================================================================
-@bot.command(name='kick', help='Expulsa o jogador AGORA (worker /rpc/kick). Uso: !kick <uid>')
+@bot.command(name='kick', help='Expulsa o jogador agora (worker /rpc/kick). Uso: !kick <uid>')
 async def kick(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
@@ -317,13 +341,12 @@ async def kick(ctx, uid: str):
     embed = discord.Embed(title="👢 Resultado do Kick", color=discord.Color.red())
     embed.add_field(name="Enviado", value=f"```json\n{fmt_json(data.get('enviado'), 500)}\n```", inline=False)
     embed.add_field(name="Mudou?", value="Sim" if data.get('mudou') else "Não", inline=True)
-    embed.add_field(name="Antes", value=f"Em sala: {antes.get('roomname')}" if antes else "Fora", inline=True)
-    embed.add_field(name="Depois", value=f"Em sala: {depois.get('roomname')}" if depois else "Fora", inline=True)
+    embed.add_field(name="Antes", value=f"Em sala: {ok(antes.get('roomname'))}" if antes else "Fora", inline=True)
+    embed.add_field(name="Depois", value=f"Em sala: {ok(depois.get('roomname'))}" if depois else "Fora", inline=True)
     embed.add_field(name="Resposta crua", value=f"```json\n{fmt_json(data.get('resposta'), 900)}\n```", inline=False)
     await ctx.send(embed=embed)
 
 async def _kickhold(ctx, uid: str, duracao_s: int, intervalo_s: int = 5):
-    """Reenvia kick a cada intervalo_s ENQUANTO o alvo estiver em sala, até duracao_s."""
     if duracao_s <= 0:
         return await enviar_erro(ctx, "Duração precisa ser > 0 (ex.: 20m, 1h).")
     inicio = time.monotonic()
@@ -345,7 +368,7 @@ async def _kickhold(ctx, uid: str, duracao_s: int, intervalo_s: int = 5):
     await ctx.send(
         f"🔁 Kickhold em `{uid}` por até **{fmt_duracao(duracao_s)}** "
         f"(reenvio a cada {intervalo_s}s, para quando sair).\n"
-        f"Sala inicial: **{sala.get('roomname', '?')}**"
+        f"Sala inicial: **{ok(sala.get('roomname'))}**"
     )
 
     while True:
@@ -361,7 +384,6 @@ async def _kickhold(ctx, uid: str, duracao_s: int, intervalo_s: int = 5):
             await asyncio.sleep(intervalo_s)
             continue
         erro_count = 0
-
         depois = sala_ou_none(data.get('depois'))
         if not depois:
             saiu_em = rodadas
@@ -415,7 +437,7 @@ async def route(ctx, route_name: str, uid: str, corpo: int = 0):
     await ctx.send(embed=embed)
 
 # ==================================================================
-# RAW
+# RAW (explícito, não é log automático)
 # ==================================================================
 @bot.command(name='raw', help='JSON cru de uma rota do worker. Uso: !raw /todas')
 async def raw(ctx, *, caminho: str):
@@ -425,10 +447,16 @@ async def raw(ctx, *, caminho: str):
     try:
         r = requests.get(f"{WORKER_URL}{caminho}", timeout=35)
     except Exception as e:
-        return await enviar_erro(ctx, str(e))
+        return await enviar_erro(ctx, f"Falha de rede: {type(e).__name__}")
     if r.status_code >= 400:
         await ctx.send(f"⚠️ HTTP {r.status_code}")
-    for b in bloco_seguro(r.text or "(vazio)", "json", 5):
+    texto = r.text or "(vazio)"
+    # aplica okDeep no JSON, se for JSON
+    try:
+        texto = json.dumps(okDeep(r.json()), indent=2, ensure_ascii=False)
+    except ValueError:
+        pass
+    for b in bloco_seguro(texto, "json", 5):
         await ctx.send(b)
 
 # ==================================================================
@@ -455,28 +483,33 @@ async def code(ctx, *, prompt: str):
         await enviar_erro(ctx, f"Groq: {e}")
 
 # ==================================================================
+# BLACKSCREEN (efeito visual, sem data.capture)
+# ==================================================================
+@bot.command(name='blackscreen', help='Envia um efeito de tela preta (embed preto).')
+async def blackscreen(ctx):
+    embed = discord.Embed(
+        title="⬛",
+        description="​",
+        color=0x000000
+    )
+    await ctx.send(embed=embed)
+
+# ==================================================================
 # AJUDA
 # ==================================================================
 @bot.command(name='help', help='Mostra todos os comandos.')
 async def help_cmd(ctx):
     embed = discord.Embed(title="📋 Comandos do Bot", color=discord.Color.gold())
-    embed.add_field(name="🏠 Salas", value="`!rooms all`\n`!rooms map <id>`", inline=False)
-    embed.add_field(name="👤 Perfil", value="`!profile <uid>` — tudo + avatar", inline=False)
-    embed.add_field(name="👥 Grupos", value="`!groups`", inline=False)
-    embed.add_field(name="🎮 Estado", value="`!status <uid>`", inline=False)
-    embed.add_field(
-        name="👢 Kick",
-        value=(
-            "`!kick <uid>` — expulsa agora (1 envio)\n"
-            "`!kickhold <uid> <duração> [intervalo]` — reenvia enquanto estiver em sala\n"
-            "`!kickloop <uid> [duração] [intervalo]` — alias de kickhold"
-        ),
-        inline=False
-    )
-    embed.add_field(name="📡 Rota crua", value="`!route <rota> <uid> [corpo]`", inline=False)
-    embed.add_field(name="📦 Raw", value="`!raw /todas`", inline=False)
-    embed.add_field(name="🤖 IA", value="`!code <pedido>`", inline=False)
-    embed.set_footer(text="Durações: 30s, 20m, 1h, 20d. O gm.kick é instantâneo; kickhold reenvia.")
+    embed.add_field(name="🏠 Salas", value="`!rooms all` — todas as salas (/todas)\n`!rooms map <id>` — salas de um mapa (/mapa)", inline=False)
+    embed.add_field(name="👤 Perfil", value="`!profile <uid>` — todas as infos + avatar (/perfil)", inline=False)
+    embed.add_field(name="👥 Grupos", value="`!groups` — grupos (/grupos)", inline=False)
+    embed.add_field(name="🎮 Estado", value="`!status <uid>` — sala atual + thumbnail se houver (/rpc/estado)", inline=False)
+    embed.add_field(name="👢 Kick", value="`!kick <uid>` — kick único (/rpc/kick)\n`!kickhold <uid> <duração> [intervalo]` — reenvia enquanto em sala\n`!kickloop <uid> [duração] [intervalo]` — alias de kickhold", inline=False)
+    embed.add_field(name="📡 Rota crua", value="`!route <rota> <uid> [corpo]` (/rpc/rota)", inline=False)
+    embed.add_field(name="📦 Raw", value="`!raw /todas` — JSON cru de qualquer rota", inline=False)
+    embed.add_field(name="🤖 IA", value="`!code <pedido>` (Groq)", inline=False)
+    embed.add_field(name="⬛ Efeito", value="`!blackscreen` — embed preto", inline=False)
+    embed.set_footer(text="Durações: 30s, 20m, 1h, 20d. null vira 'sucesso'. Sempre adicione '1' antes do UID.")
     await ctx.send(embed=embed)
 
 bot.run(DISCORD_TOKEN)
