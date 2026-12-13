@@ -482,19 +482,7 @@ async def code(ctx, *, prompt: str):
     except Exception as e:
         await enviar_erro(ctx, f"Groq: {e}")
 
-# ==================================================================
-# BLACKSCREEN (efeito visual, sem data.capture)
-# ==================================================================
-@bot.command(name='blackscreen', help='Envia um efeito de tela preta (embed preto).')
-async def blackscreen(ctx):
-    embed = discord.Embed(
-        title="⬛",
-        description="​",
-        color=0x000000
-    )
-    await ctx.send(embed=embed)
-
-# ==================================================================
+=================================
 # AJUDA
 # ==================================================================
 @bot.command(name='help', help='Mostra todos os comandos.')
