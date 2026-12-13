@@ -2,6 +2,7 @@ import discord
 from discord.ext import commands
 import requests
 import os
+import json
 from groq import Groq
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -10,10 +11,10 @@ WORKER_URL = os.getenv("WORKER_URL", "https://mini-worldmap.apiminiworld.workers
 
 intents = discord.Intents.default()
 intents.message_content = True
-bot = commands.Bot(command_prefix="!", intents=intents)
-groq_client = Groq(api_key=GROQ_KEY)
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+groq_client = Groq(api_key=GROQ_KEY) if GROQ_KEY else None
 
-# --- UTILITÁRIO PARA NORMALIZAR O UID ---
+# ---------------- utilidades ----------------
 def normalizar_uid(uid: str) -> str:
     """Adiciona o '1' na frente se o UID tiver 9 dígitos."""
     uid = uid.strip()
@@ -21,179 +22,292 @@ def normalizar_uid(uid: str) -> str:
         return "1" + uid
     return uid
 
+def get_worker(path: str, params: dict = None, timeout: int = 25):
+    """GET no worker. Devolve (dados, erro)."""
+    try:
+        r = requests.get(f"{WORKER_URL}{path}", params=params or {}, timeout=timeout)
+        data = r.json()
+        if isinstance(data, dict) and data.get("erro"):
+            return data, data["erro"]
+        return data, None
+    except Exception as e:
+        return None, str(e)
+
+def fmt_json(obj, limite=1000):
+    """Formata JSON bonito e corta se passar do limite."""
+    try:
+        s = json.dumps(obj, indent=2, ensure_ascii=False)
+    except Exception:
+        s = str(obj)
+    return s if len(s) <= limite else s[:limite] + "\n... (cortado)"
+
+async def enviar_erro(ctx, msg):
+    e = discord.Embed(title="❌ Erro", description=str(msg)[:2000], color=discord.Color.red())
+    await ctx.send(embed=e)
+
+# ---------------- eventos ----------------
 @bot.event
 async def on_ready():
     print(f'✅ Bot online como {bot.user}')
 
 # ==================================================================
-# MÓDULO 1: SALAS (ROTAS HTTP)
+# MÓDULO 1: SALAS
 # ==================================================================
-@bot.group(name='rooms', invoke_without_command=True)
+@bot.group(name='rooms', invoke_without_command=True, help='Comandos de salas: all, map <id>')
 async def rooms(ctx):
-    embed = discord.Embed(title="🏠 Room Commands", description="Use `!rooms <subcommand>`", color=discord.Color.blue())
-    embed.add_field(name="!rooms all", value="List all open rooms", inline=False)
-    embed.add_field(name="!rooms map <id>", value="List rooms in a specific map", inline=False)
+    embed = discord.Embed(
+        title="🏠 Comandos de Salas",
+        description="Use `!rooms all` ou `!rooms map <map_type>`",
+        color=discord.Color.blue()
+    )
+    embed.add_field(name="!rooms all", value="Lista todas as salas abertas (rota /todas)", inline=False)
+    embed.add_field(name="!rooms map <id>", value="Lista salas de um mapa (rota /mapa)", inline=False)
     await ctx.send(embed=embed)
 
-@rooms.command(name='all')
+@rooms.command(name='all', help='Lista todas as salas abertas (worker /todas).')
 async def rooms_all(ctx):
-    await ctx.send("🔍 Fetching all rooms...")
-    try:
-        res = requests.get(f"{WORKER_URL}/todas", timeout=20)
-        data = res.json()
-        if data.get("erro"):
-            await ctx.send(f"❌ Error: {data['erro']}")
-            return
-        lista = data.get("list", [])
-        if not lista:
-            await ctx.send("No rooms found.")
-            return
-        embed = discord.Embed(title=f"🏠 Open Rooms ({len(lista)})", color=discord.Color.green())
+    await ctx.send("🔍 Buscando todas as salas...")
+    data, erro = get_worker("/todas")
+    if erro:
+        return await enviar_erro(ctx, erro)
+    lista = data.get("list", [])
+    embed = discord.Embed(
+        title=f"🏠 Salas abertas ({data.get('count', len(lista))})",
+        color=discord.Color.green()
+    )
+    if not lista:
+        embed.description = "Nenhuma sala aberta agora."
+    else:
         for s in lista[:10]:
-            embed.add_field(name=s.get('room_name', 'No name'), value=f"Owner: {s.get('uname')} | Players: {s.get('cur_count')}/{s.get('max_count')}", inline=False)
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {e}")
+            embed.add_field(
+                name=s.get('room_name', 'Sem nome'),
+                value=(
+                    f"Dono: **{s.get('uname', '?')}** (`{s.get('uin', '?')}`)\n"
+                    f"Jogadores: **{s.get('cur_count', '?')}/{s.get('max_count', '?')}**\n"
+                    f"Mapa: `{s.get('map_type', '?')}` | IP: `{s.get('room_ip', '?')}`"
+                ),
+                inline=False
+            )
+        if len(lista) > 10:
+            embed.set_footer(text=f"Mostrando 10 de {len(lista)}. Use !raw /todas para ver tudo.")
+    await ctx.send(embed=embed)
 
-@rooms.command(name='map')
+@rooms.command(name='map', help='Lista salas de um mapa (worker /mapa?map_type=).')
 async def rooms_map(ctx, map_type: str):
-    await ctx.send(f"🔍 Fetching rooms for map `{map_type}`...")
-    try:
-        res = requests.get(f"{WORKER_URL}/mapa?map_type={map_type}", timeout=20)
-        data = res.json()
-        if data.get("erro"):
-            await ctx.send(f"❌ Error: {data['erro']}")
-            return
-        lista = data.get("roomlist", [])
-        if not lista:
-            await ctx.send(data.get("aviso", "No rooms found."))
-            return
-        embed = discord.Embed(title=f"🗺️ Rooms in Map ({len(lista)})", color=discord.Color.green())
+    await ctx.send(f"🔍 Buscando salas do mapa `{map_type}`...")
+    data, erro = get_worker("/mapa", {"map_type": map_type})
+    if erro and not data.get("roomlist"):
+        return await enviar_erro(ctx, erro)
+    lista = data.get("roomlist", [])
+    embed = discord.Embed(
+        title=f"🗺️ Salas do mapa {map_type} ({data.get('count', len(lista))})",
+        color=discord.Color.green()
+    )
+    if not lista:
+        embed.description = data.get("aviso", "Nenhuma sala encontrada.")
+    else:
         for s in lista[:10]:
-            embed.add_field(name=s.get('room_name', 'No name'), value=f"Owner: {s.get('uname')} | Players: {s.get('cur_count')}/{s.get('max_count')}", inline=False)
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {e}")
+            embed.add_field(
+                name=s.get('room_name', 'Sem nome'),
+                value=(
+                    f"Dono: **{s.get('uname', '?')}** (`{s.get('uin', '?')}`)\n"
+                    f"Jogadores: **{s.get('cur_count', '?')}/{s.get('max_count', '?')}**\n"
+                    f"IP: `{s.get('room_ip', '?')}` | Porta: `{s.get('room_port', '?')}`"
+                ),
+                inline=False
+            )
+    await ctx.send(embed=embed)
 
 # ==================================================================
-# MÓDULO 2: PERFIL (ROTAS HTTP)
+# MÓDULO 2: PERFIL
 # ==================================================================
-@bot.command(name='profile')
+@bot.command(name='profile', help='Perfil de um jogador (worker /perfil?uin=).')
 async def profile(ctx, uid: str):
     uid = normalizar_uid(uid)
-    await ctx.send(f"🔍 Fetching profile for `{uid}`...")
-    try:
-        res = requests.get(f"{WORKER_URL}/perfil?uin={uid}", timeout=20)
-        data = res.json()
-        if data.get("erro"):
-            await ctx.send(f"❌ Error: {data['erro']}")
-            return
-        
-        embed = discord.Embed(title=f"👤 {data.get('nick', 'Unknown')}", description=f"**UID:** `{data.get('uin')}`\n**Status:** {data.get('mood', 'No status')}", color=discord.Color.blue())
-        if data.get('avatar_url'):
-            embed.set_thumbnail(url=data['avatar_url'])
-        
-        embed.add_field(name="Gender", value="Male" if data.get('gender') == 1 else "Female" if data.get('gender') == 2 else "Other", inline=True)
-        embed.add_field(name="Country", value=data.get('country', '?'), inline=True)
-        embed.add_field(name="Level", value=str(data.get('level', '?')), inline=True)
-        embed.add_field(name="VIP", value=f"Level {data.get('vip_level', 0)}", inline=True)
-        embed.add_field(name="Device", value=f"`{data.get('device_id', '?')}`", inline=True)
-        
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {e}")
+    await ctx.send(f"🔍 Buscando perfil de `{uid}`...")
+    data, erro = get_worker("/perfil", {"uin": uid})
+    if erro:
+        return await enviar_erro(ctx, erro)
+    genero = {1: "Masculino", 2: "Feminino"}.get(data.get('gender'), "Outro")
+    embed = discord.Embed(
+        title=f"👤 {data.get('nick', 'Desconhecido')}",
+        description=data.get("mood", "Sem status"),
+        color=discord.Color.blue()
+    )
+    embed.add_field(name="UID", value=f"`{data.get('uin')}`", inline=True)
+    embed.add_field(name="Gênero", value=genero, inline=True)
+    embed.add_field(name="País", value=data.get('country', '?'), inline=True)
+    embed.add_field(name="VIP", value=f"Nível {data.get('vip_level', 0)}", inline=True)
+    embed.add_field(name="Popularidade", value=str(data.get('popularity', '?')), inline=True)
+    embed.add_field(name="Permissão", value=str(data.get('permission', '?')), inline=True)
+    embed.add_field(name="Modelo", value=str(data.get('model', '?')), inline=True)
+    embed.add_field(name="Skin ID", value=str(data.get('skin_id', '?')), inline=True)
+    embed.add_field(name="Head ID", value=str(data.get('head_id', '?')), inline=True)
+    embed.add_field(name="Head Frame", value=str(data.get('head_frame_id', '?')), inline=True)
+    embed.add_field(name="Device ID", value=f"`{data.get('device_id', '?')}`", inline=False)
+    embed.add_field(name="Criado em", value=str(data.get('create_time', '?')), inline=True)
+    embed.set_footer(text=f"ret={data.get('ret', '?')}")
+    await ctx.send(embed=embed)
 
 # ==================================================================
-# MÓDULO 3: GRUPOS (ROTAS HTTP)
+# MÓDULO 3: GRUPOS
 # ==================================================================
-@bot.command(name='groups')
+@bot.command(name='groups', help='Grupos da conta configurada (worker /grupos).')
 async def groups(ctx):
-    await ctx.send("🔍 Fetching your groups...")
-    try:
-        res = requests.get(f"{WORKER_URL}/grupos", timeout=20)
-        data = res.json()
-        if data.get("erro"):
-            await ctx.send(f"❌ Error: {data['erro']}")
-            return
-        lista = data.get("data", [])
-        if not lista:
-            await ctx.send("No groups found.")
-            return
-        embed = discord.Embed(title=f"👥 Your Groups ({len(lista)})", color=discord.Color.purple())
+    await ctx.send("🔍 Buscando grupos...")
+    data, erro = get_worker("/grupos")
+    if erro:
+        return await enviar_erro(ctx, erro)
+    lista = data.get("data", [])
+    embed = discord.Embed(
+        title=f"👥 Grupos ({data.get('count', len(lista))})",
+        color=discord.Color.purple()
+    )
+    if not lista:
+        embed.description = "Nenhum grupo encontrado."
+    else:
         for g in lista[:5]:
-            embed.add_field(name=g.get('group_name', 'No name'), value=f"ID: {g.get('group_id')} | Members: {g.get('members_num')}", inline=False)
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {e}")
+            embed.add_field(
+                name=g.get('group_name', 'Sem nome'),
+                value=(
+                    f"ID: `{g.get('group_id', '?')}`\n"
+                    f"Membros: {g.get('members_num', '?')}\n"
+                    f"Dono: `{g.get('owner_uin', '?')}`"
+                ),
+                inline=False
+            )
+    # mostra setting cru também
+    setting = data.get("setting") or {}
+    if setting:
+        embed.add_field(name="Setting", value=f"```json\n{fmt_json(setting, 900)}\n```", inline=False)
+    embed.set_footer(text=f"ret={data.get('ret', '?')}")
+    await ctx.send(embed=embed)
 
 # ==================================================================
-# MÓDULO 4: ESTADO E AÇÕES DIRETAS
+# MÓDULO 4: ESTADO E AÇÕES
 # ==================================================================
-@bot.command(name='status')
+@bot.command(name='status', help='Em qual sala o jogador está (worker /rpc/estado).')
 async def status(ctx, uid: str):
     uid = normalizar_uid(uid)
-    await ctx.send(f"🎮 Checking status for `{uid}`...")
-    try:
-        res = requests.get(f"{WORKER_URL}/rpc/estado?uin={uid}", timeout=20)
-        data = res.json()
-        if data.get("emJogo"):
-            sala = data.get("sala", {})
-            embed = discord.Embed(title="🟢 In Game", color=discord.Color.green())
-            embed.add_field(name="Room", value=sala.get('roomname', '?'))
-            embed.add_field(name="Players", value=f"{sala.get('curPlayerNum')}/{sala.get('maxPlayerNum')}")
-            embed.add_field(name="Host", value="Yes" if sala.get('isHost') else "No")
-            await ctx.send(embed=embed)
-        else:
-            await ctx.send("🔴 Not in a room.")
-    except Exception as e:
-        await ctx.send(f"❌ Error: {e}")
+    await ctx.send(f"🎮 Consultando estado de `{uid}`...")
+    data, erro = get_worker("/rpc/estado", {"uin": uid})
+    if erro:
+        return await enviar_erro(ctx, erro)
+    if data.get("emJogo"):
+        sala = data.get("sala") or {}
+        embed = discord.Embed(title="🟢 Em jogo", color=discord.Color.green())
+        embed.add_field(name="Nick", value=str(data.get('nick', '?')), inline=True)
+        embed.add_field(name="Sala", value=str(sala.get('roomname', '?')), inline=True)
+        embed.add_field(name="Room ID", value=str(sala.get('roomID', '?')), inline=True)
+        embed.add_field(name="Jogadores", value=f"{sala.get('curPlayerNum', '?')}/{sala.get('maxPlayerNum', '?')}", inline=True)
+        embed.add_field(name="Host?", value="Sim" if sala.get('isHost') else "Não", inline=True)
+        embed.add_field(name="Host Type", value=str(sala.get('hostType', '?')), inline=True)
+        embed.add_field(name="Room Type", value=str(sala.get('roomtype', '?')), inline=True)
+        embed.add_field(name="Room Label", value=str(sala.get('roomlabel', '?')), inline=True)
+        embed.add_field(name="Team Mode", value=str(sala.get('teamMode', '?')), inline=True)
+        embed.set_footer(text=f"code={data.get('code', '?')}")
+        await ctx.send(embed=embed)
+        # statusinfo cru
+        await ctx.send(f"**statusinfo cru:**\n```json\n{fmt_json(data.get('statusinfo'), 1500)}\n```")
+    else:
+        embed = discord.Embed(title="🔴 Fora de sala", color=discord.Color.red())
+        embed.add_field(name="Nick", value=str(data.get('nick', '?')), inline=True)
+        embed.set_footer(text=f"code={data.get('code', '?')}")
+        await ctx.send(embed=embed)
 
-@bot.command(name='kick')
+@bot.command(name='kick', help='Kicka um jogador (worker /rpc/kick?alvo=). Mostra antes/depois.')
 async def kick(ctx, uid: str):
     uid = normalizar_uid(uid)
-    await ctx.send(f"👢 Kicking `{uid}`...")
-    try:
-        res = requests.get(f"{WORKER_URL}/rpc/kick?alvo={uid}", timeout=25)
-        data = res.json()
-        embed = discord.Embed(title="👢 Kick Result", color=discord.Color.red())
-        embed.add_field(name="Before", value="In room" if data.get('antes') else "Out")
-        embed.add_field(name="After", value="In room" if data.get('depois') else "Out")
-        embed.add_field(name="Changed?", value="Yes" if data.get('mudou') else "No")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {e}")
+    await ctx.send(f"👢 Enviando kick para `{uid}`...")
+    data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=35)
+    if erro:
+        return await enviar_erro(ctx, erro)
 
-@bot.command(name='kickloop')
+    embed = discord.Embed(title="👢 Resultado do Kick", color=discord.Color.red())
+    embed.add_field(name="Enviado", value=f"```json\n{fmt_json(data.get('enviado'), 500)}\n```", inline=False)
+    embed.add_field(name="Mudou?", value="Sim" if data.get('mudou') else "Não", inline=True)
+
+    antes = data.get('antes')
+    depois = data.get('depois')
+    embed.add_field(name="Antes", value="Em sala" if antes else "Fora", inline=True)
+    embed.add_field(name="Depois", value="Em sala" if depois else "Fora", inline=True)
+
+    if antes:
+        embed.add_field(name="Sala (antes)", value=str(antes.get('roomname', '?')), inline=True)
+    if depois:
+        embed.add_field(name="Sala (depois)", value=str(depois.get('roomname', '?')), inline=True)
+
+    embed.add_field(name="Resposta crua", value=f"```json\n{fmt_json(data.get('resposta'), 900)}\n```", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='kickloop', help='Repete kick N vezes (worker /rpc/loop). Uso: !kickloop <uid> [vezes]')
 async def kickloop(ctx, uid: str, times: int = 5):
     uid = normalizar_uid(uid)
-    await ctx.send(f"🔄 Starting kick loop on `{uid}` for {times} times...")
-    try:
-        res = requests.get(f"{WORKER_URL}/rpc/loop?alvo={uid}&vezes={times}&intervalo=1", timeout=60)
-        data = res.json()
-        embed = discord.Embed(title="🔄 Loop Finished", color=discord.Color.orange())
-        embed.add_field(name="Rounds", value=str(len(data.get('rodadas', []))))
-        embed.add_field(name="Left?", value="Yes" if data.get('saiu') else "No")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {e}")
+    await ctx.send(f"🔄 Iniciando loop de kick em `{uid}` por {times}x...")
+    data, erro = get_worker("/rpc/loop", {"alvo": uid, "vezes": times, "intervalo": 1}, timeout=90)
+    if erro:
+        return await enviar_erro(ctx, erro)
 
-@bot.command(name='route')
+    embed = discord.Embed(title="🔄 Loop finalizado", color=discord.Color.orange())
+    embed.add_field(name="Rota", value=str(data.get('rota', '?')), inline=True)
+    embed.add_field(name="Alvo", value=str(data.get('alvo', '?')), inline=True)
+    embed.add_field(name="Rodadas", value=str(len(data.get('rodadas', []))), inline=True)
+    embed.add_field(name="Saiu?", value="Sim" if data.get('saiu') else "Não", inline=True)
+    embed.add_field(name="Saiu em", value=str(data.get('saiuEm', '?')), inline=True)
+    embed.add_field(name="Sala inicial", value=str((data.get('salaInicial') or {}).get('roomname', '?')), inline=True)
+
+    # resumo das rodadas
+    rodadas = data.get('rodadas', [])
+    if rodadas:
+        resumo = "\n".join(
+            f"#{r.get('n')}: sala={'sim' if r.get('sala') else 'não'}"
+            for r in rodadas[:15]
+        )
+        embed.add_field(name="Rodadas (resumo)", value=f"```{resumo}```", inline=False)
+
+    embed.add_field(name="JSON cru", value=f"```json\n{fmt_json(data, 1500)}\n```", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='route', help='Envia uma rota crua (worker /rpc/rota). Uso: !route <rota> <uid>')
 async def route(ctx, route_name: str, uid: str):
     uid = normalizar_uid(uid)
-    await ctx.send(f"📡 Sending route `{route_name}` to `{uid}`...")
-    try:
-        res = requests.get(f"{WORKER_URL}/rpc/rota?rota={route_name}&alvo={uid}", timeout=25)
-        data = res.json()
-        await ctx.send(f"✅ Response:\n```json\n{data.get('resposta', data)}\n```")
-    except Exception as e:
-        await ctx.send(f"❌ Error: {e}")
+    await ctx.send(f"📡 Enviando rota `{route_name}` para `{uid}`...")
+    data, erro = get_worker("/rpc/rota", {"rota": route_name, "alvo": uid}, timeout=35)
+    if erro:
+        return await enviar_erro(ctx, erro)
+    embed = discord.Embed(title="📡 Resposta da rota", color=discord.Color.blurple())
+    embed.add_field(name="Enviado", value=f"```json\n{fmt_json(data.get('enviado'), 500)}\n```", inline=False)
+    embed.add_field(name="Resposta", value=f"```json\n{fmt_json(data.get('resposta'), 1500)}\n```", inline=False)
+    await ctx.send(embed=embed)
 
 # ==================================================================
-# MÓDULO 5: IA (GROQ)
+# MÓDULO 5: RAW (ver tudo que o worker devolve)
 # ==================================================================
-@bot.command(name='code')
+@bot.command(name='raw', help='Mostra o JSON cru de uma rota do worker. Uso: !raw /todas ou !raw /perfil?uin=123')
+async def raw(ctx, *, caminho: str):
+    if not caminho.startswith("/"):
+        caminho = "/" + caminho
+    await ctx.send(f"📦 GET `{WORKER_URL}{caminho}` ...")
+    try:
+        r = requests.get(f"{WORKER_URL}{caminho}", timeout=30)
+        texto = r.text
+    except Exception as e:
+        return await enviar_erro(ctx, str(e))
+    # Discord tem limite de 2000 chars por mensagem; manda em blocos
+    blocos = [texto[i:i+1900] for i in range(0, len(texto), 1900)] or [""]
+    for i, b in enumerate(blocos[:5]):
+        await ctx.send(f"```json\n{b}\n```")
+    if len(blocos) > 5:
+        await ctx.send(f"⚠️ Resposta muito longa ({len(texto)} chars). Mostrando os primeiros 5 blocos.")
+
+# ==================================================================
+# MÓDULO 6: IA (GROQ)
+# ==================================================================
+@bot.command(name='code', help='Gera código com IA (Groq). Uso: !code <pedido>')
 async def code(ctx, *, prompt: str):
-    await ctx.send(f"🤖 Generating code for: *{prompt}*...")
+    if not groq_client:
+        return await enviar_erro(ctx, "GROQ_API_KEY não configurada.")
+    await ctx.send(f"🤖 Gerando código para: *{prompt}*...")
     try:
         completion = groq_client.chat.completions.create(
             model="openai/gpt-oss-120b",
@@ -204,24 +318,36 @@ async def code(ctx, *, prompt: str):
             temperature=0.5,
         )
         generated = completion.choices[0].message.content
-        await ctx.send(f"```python\n{generated}\n```")
+        # manda em blocos por causa do limite
+        blocos = [generated[i:i+1900] for i in range(0, len(generated), 1900)] or [""]
+        for b in blocos[:5]:
+            await ctx.send(f"```python\n{b}\n```")
     except Exception as e:
-        await ctx.send(f"❌ Groq Error: {e}")
+        await enviar_erro(ctx, f"Groq: {e}")
 
 # ==================================================================
 # AJUDA
 # ==================================================================
-@bot.command(name='help')
+@bot.command(name='help', help='Mostra todos os comandos.')
 async def help_cmd(ctx):
-    embed = discord.Embed(title="📋 Bot Commands", color=discord.Color.gold())
-    embed.add_field(name="🏠 Rooms", value="`!rooms all`\n`!rooms map <id>`", inline=False)
-    embed.add_field(name="👤 Profile", value="`!profile <uid>`", inline=False)
-    embed.add_field(name="👥 Groups", value="`!groups`", inline=False)
-    embed.add_field(name="🎮 Status", value="`!status <uid>`", inline=False)
-    embed.add_field(name="👢 Kick", value="`!kick <uid>`\n`!kickloop <uid> <times>`", inline=False)
-    embed.add_field(name="📡 Route", value="`!route <route> <uid>`", inline=False)
-    embed.add_field(name="🤖 AI", value="`!code <prompt>`", inline=False)
-    embed.set_footer(text="⚠️ Always add a '1' before any UID (e.g., 1338660860).")
+    embed = discord.Embed(title="📋 Comandos do Bot", color=discord.Color.gold())
+    embed.add_field(
+        name="🏠 Salas",
+        value="`!rooms all` — todas as salas (/todas)\n`!rooms map <id>` — salas de um mapa (/mapa)",
+        inline=False
+    )
+    embed.add_field(name="👤 Perfil", value="`!profile <uid>` — perfil (/perfil)", inline=False)
+    embed.add_field(name="👥 Grupos", value="`!groups` — grupos (/grupos)", inline=False)
+    embed.add_field(name="🎮 Estado", value="`!status <uid>` — em qual sala está (/rpc/estado)", inline=False)
+    embed.add_field(
+        name="👢 Ações",
+        value="`!kick <uid>` — kick único (/rpc/kick)\n`!kickloop <uid> [vezes]` — kick repetido (/rpc/loop)",
+        inline=False
+    )
+    embed.add_field(name="📡 Rota crua", value="`!route <rota> <uid>` — envia rota (/rpc/rota)", inline=False)
+    embed.add_field(name="📦 Raw", value="`!raw /todas` — JSON cru de qualquer rota do worker", inline=False)
+    embed.add_field(name="🤖 IA", value="`!code <pedido>` — gera código (Groq)", inline=False)
+    embed.set_footer(text="⚠️ Sempre adicione um '1' antes do UID (ex.: 1338660860).")
     await ctx.send(embed=embed)
 
 bot.run(DISCORD_TOKEN)
