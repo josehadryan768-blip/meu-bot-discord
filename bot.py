@@ -117,7 +117,6 @@ def esta_em_sala(uid: str):
     return bool(data.get("emJogo") and sala), sala, None
 
 def pegar_nome(uid: str) -> str:
-    """Tenta pegar o nick do jogador. Retorna o UID se não achar."""
     data, _ = get_worker("/perfil", {"uin": uid}, timeout=12)
     if data and data.get("nick") and data.get("nick") != "Desconhecido":
         return str(data["nick"])
@@ -136,7 +135,8 @@ async def rooms(ctx):
     embed = discord.Embed(title="🏠 Salas", color=discord.Color.blue())
     embed.add_field(name="!rooms all", value="Lista todas as salas abertas no momento", inline=False)
     embed.add_field(name="!rooms map <id>", value="Lista as salas de um mapa específico", inline=False)
-    embed.add_field(name="!rooms owners", value="Mostra todos os donos de sala que estão abertas agora", inline=False)
+    embed.add_field(name="!rooms maps", value="Lista todos os map_type (UID do mapa) + nomes", inline=False)
+    embed.add_field(name="!rooms owners", value="Mostra todos os donos de sala abertas agora", inline=False)
     await ctx.send(embed=embed)
 
 @rooms.command(name="all")
@@ -194,6 +194,65 @@ async def rooms_map(ctx, map_type: str):
                 inline=False
             )
     await ctx.send(embed=embed)
+
+@rooms.command(name="maps")
+async def rooms_maps(ctx):
+    await ctx.send("🔍 Buscando mapas abertos agora...")
+    data, erro = get_worker("/todas")
+    if data is None:
+        return await enviar_erro(ctx, erro)
+
+    lista = data.get("list") or []
+    mapas = {}
+
+    for s in lista:
+        if not isinstance(s, dict):
+            continue
+        map_type = str(s.get("map_type") or "").strip()
+        if not map_type:
+            continue
+
+        nome = s.get("map_name") or s.get("room_name") or "Sem nome"
+
+        if map_type not in mapas:
+            mapas[map_type] = {
+                "nome": nome,
+                "salas": 1,
+                "jogadores": int(s.get("cur_count") or 0)
+            }
+        else:
+            mapas[map_type]["salas"] += 1
+            mapas[map_type]["jogadores"] += int(s.get("cur_count") or 0)
+
+    if not mapas:
+        return await ctx.send("Nenhum mapa encontrado no momento.")
+
+    ordenados = sorted(mapas.items(), key=lambda x: x[1]["salas"], reverse=True)
+
+    embed = discord.Embed(
+        title=f"🗺️ Mapas abertos agora ({len(ordenados)})",
+        description="Use o **map_type** no comando:\n`!rooms map <map_type>`",
+        color=discord.Color.green()
+    )
+
+    for map_type, info in ordenados[:25]:
+        embed.add_field(
+            name=f"{info['nome'][:40]}",
+            value=(
+                f"**map_type:** `{map_type}`\n"
+                f"Salas: **{info['salas']}** | Jogadores: **{info['jogadores']}**"
+            ),
+            inline=True
+        )
+
+    if len(ordenados) > 25:
+        embed.set_footer(text=f"Mostrando 25 de {len(ordenados)} mapas")
+
+    await ctx.send(embed=embed)
+
+    lista_ids = "\n".join([f"{mt} | {info['nome']}" for mt, info in ordenados[:40]])
+    for b in bloco_seguro(lista_ids, "", 3):
+        await ctx.send(b)
 
 @rooms.command(name="owners")
 async def rooms_owners(ctx):
@@ -346,7 +405,7 @@ async def kick(ctx, uid: str):
     embed.add_field(name="Status", value="sucesso", inline=True)
     await ctx.send(embed=embed)
 
-# ===================== TELA PRETA =====================
+# ===================== TELA =====================
 @bot.command(name="tela", help="Envia data.capture (tela preta) no jogador")
 async def tela(ctx, uid: str):
     try:
@@ -524,7 +583,6 @@ async def clearserves(ctx):
     sucesso = 0
     falha = 0
     for uid in list(uids)[:50]:
-        nome = nomes.get(uid, uid)
         data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=25)
         if data is None:
             falha += 1
@@ -609,6 +667,7 @@ async def help_cmd(ctx):
         value=(
             "`!rooms all` — lista todas as salas abertas\n"
             "`!rooms map <id>` — salas de um mapa\n"
+            "`!rooms maps` — lista todos os map_type + nomes\n"
             "`!rooms owners` — lista os donos das salas"
         ),
         inline=False
