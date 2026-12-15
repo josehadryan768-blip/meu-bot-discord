@@ -904,6 +904,98 @@ async def testar(ctx, uid: str):
     embed.set_footer(text="Todas iguais ao controle = o canal aceita e descarta")
     await ctx.send(embed=embed)
 
+@bot.command(name="info", help="Mostra TUDO que o friend_info devolve de um jogador")
+async def info(ctx, uid: str, bruto: str = None):
+    try:
+        uid = normalizar_uid(uid)
+    except ValueError as e:
+        return await enviar_erro(ctx, e)
+
+    await ctx.send(f"🔎 Lendo friend_info de `{uid}`...")
+    data, erro = get_worker("/friend_info", {"uin": uid}, timeout=30)
+    if data is None:
+        return await enviar_erro(ctx, erro)
+    if not data.get("encontrado"):
+        return await enviar_erro(ctx, data.get("erro") or "jogador não encontrado")
+
+    bi = data.get("baseinfo") or {}
+    pr = data.get("perfil") or {}
+    role = data.get("nick")
+    rel = data.get("relacoes") or {}
+    sala = data.get("sala") or {}
+
+    embed = discord.Embed(
+        title=f"🔎 {ok(role)}",
+        description=str(pr.get("moodText") or "Sem status"),
+        color=discord.Color.green() if data.get("online") else discord.Color.dark_grey())
+
+    if pr.get("avatar"):
+        embed.set_thumbnail(url=pr["avatar"])
+
+    embed.add_field(name="UID", value=f"`{uid}`", inline=True)
+    embed.add_field(name="Online", value="🟢 sim" if data.get("online") else "🔴 não", inline=True)
+    embed.add_field(name="Em jogo", value="🎮 sim" if data.get("emJogo") else "—", inline=True)
+
+    # ---- baseinfo
+    embed.add_field(
+        name="📋 baseinfo",
+        value=(
+            f"ApiID: `{ok(bi.get('apiiD'))}`\n"
+            f"CltVersion: `{ok(bi.get('cltVersion'))}`\n"
+            f"Model: `{ok(bi.get('model'))}`\n"
+            f"SkinID: `{ok(bi.get('skinId'))}`\n"
+            f"Último login: `{ok(bi.get('lastLogin'))}`"
+        ),
+        inline=True)
+
+    # ---- perfil
+    genero = {1: "Masculino", 2: "Feminino"}.get(pr.get("genero"), "Outro")
+    embed.add_field(
+        name="👤 perfil",
+        value=(
+            f"País: `{ok(pr.get('pais'))}`\n"
+            f"Gênero: `{genero}`\n"
+            f"Idioma: `{ok(pr.get('idioma'))}`\n"
+            f"Downloads: `{ok(pr.get('downloads'))}`\n"
+            f"Atualizado: `{ok(pr.get('atualizado'))}`"
+        ),
+        inline=True)
+
+    if pr.get("moodIcon"):
+        embed.add_field(name="Mood icon", value=f"`{pr['moodIcon']}`", inline=True)
+    if pr.get("avatarMd5"):
+        embed.add_field(name="Avatar MD5", value=f"`{pr['avatarMd5'][:16]}...`", inline=True)
+
+    # ---- relacoes
+    if rel:
+        linhas = "\n".join(f"`{k}`: {v}" for k, v in list(rel.items())[:8])
+        embed.add_field(name="🤝 relações", value=linhas[:1000], inline=False)
+
+    # ---- sala
+    if sala:
+        embed.add_field(
+            name="🏠 sala",
+            value=(
+                f"Nome: **{ok(sala.get('roomname'))}**\n"
+                f"Jogadores: `{ok(sala.get('curPlayerNum'))}/{ok(sala.get('maxPlayerNum'))}`\n"
+                f"Host: `{'sim' if sala.get('isHost') else 'não'}`\n"
+                f"RoomID: `{str(sala.get('roomID'))[:36]}`"
+            ),
+            inline=False)
+
+    embed.set_footer(text="Fonte: friend_info — use !statusinfo para o statusinfo cru")
+
+    # ---- bruto (opcional)
+    if bruto and bruto.lower() in ("bruto", "raw", "tudo"):
+        enviados = [embed]
+        await ctx.send(embed=embed)
+        texto = json.dumps(sanitizar(data.get("raw")), indent=2, ensure_ascii=False)
+        for b in bloco_seguro(texto, "json", 4):
+            await ctx.send(b)
+        return
+
+    await ctx.send(embed=embed)
+
 @bot.command(name="statusinfo", help="Mostra o statusinfo cru e detalhado de um jogador")
 async def statusinfo(ctx, uid: str):
     try:
@@ -1020,6 +1112,8 @@ async def help_cmd(ctx):
         name="👤 Jogador",
         value=(
             "`!profile <uid>` — Perfil completo do jogador\n"
+            "`!info <uid>` — TUDO do friend_info (baseinfo, perfil, relações, sala)\n"
+            "`!info <uid> bruto` — O mesmo + JSON cru\n"
             "`!status <uid>` — Mostra se está em sala e qual\n"
             "`!statusinfo <uid>` — statusinfo cru e detalhado da sala\n"
             "`!nick <uid>` — Só o nick, consulta rápida\n"
