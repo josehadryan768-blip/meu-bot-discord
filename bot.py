@@ -522,7 +522,7 @@ async def groups(ctx):
     await ctx.send(embed=embed)
 
 # ===================== KICK / TELA =====================
-@bot.command(name="kick", help="Expulsa o jogador da sala atual. Ex: !kick <uid>")
+@bot.command(name="kick", help="Trava a tela e expulsa o jogador da sala. Ex: !kick <uid>")
 async def kick(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
@@ -534,6 +534,7 @@ async def kick(ctx, uid: str):
     nome = pegar_nome(uid)
     await ctx.send(f"👢 Expulsando **{nome}** (`{uid}`)...")
     get_worker("/rpc/rota", {"rota": "data.update", "alvo": uid, "corpo": 0}, timeout=20)
+    get_worker("/rpc/rota", {"rota": "data.capture", "alvo": uid, "corpo": 0}, timeout=20)
     data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=45)
     if data is None:
         return await enviar_erro(ctx, erro)
@@ -599,8 +600,7 @@ async def _hold_task(ctx, uid, nome, duracao_s, intervalo_ms, usar_tela=False):
             if is_protegido(uid):
                 break
             get_worker("/rpc/rota", {"rota": "data.update", "alvo": uid, "corpo": 0}, timeout=20)
-            if usar_tela:
-                get_worker("/rpc/rota", {"rota": "data.capture", "alvo": uid, "corpo": 0}, timeout=20)
+            get_worker("/rpc/rota", {"rota": "data.capture", "alvo": uid, "corpo": 0}, timeout=20)
             get_worker("/rpc/kick", {"alvo": uid}, timeout=35)
             envios += 1
             await asyncio.sleep(ms_para_seg(intervalo_ms))
@@ -674,7 +674,7 @@ async def holdstop(ctx, uid: str):
 # Cada combo é uma lista de rotas enviadas em sequência. "kick" usa o
 # /rpc/kick (que lê estado antes e depois); o resto vai por /rpc/rota.
 COMBOS = {
-    "charge": (["data.update", "data.update", "data.capture", "gm.kick"], "sai da sala e tela travada"),
+    "charge": (["data.update", "data.capture", "data.update", "data.capture", "gm.kick"], "sai da sala e tela travada"),
 
 }
 
@@ -832,6 +832,7 @@ async def _clearserves_loop(ctx, duracao_s, intervalo_ms):
                     continue
                 # data.update trava a tela; depois o kick derruba
                 get_worker("/rpc/rota", {"rota": "data.update", "alvo": uid, "corpo": 0}, timeout=20)
+                get_worker("/rpc/rota", {"rota": "data.capture", "alvo": uid, "corpo": 0}, timeout=20)
                 d, _ = get_worker("/rpc/kick", {"alvo": uid}, timeout=25)
                 if d is None:
                     falhas += 1
@@ -1310,7 +1311,7 @@ async def help_cmd(ctx):
     embed.add_field(
         name="👢 Kick / Tela",
         value=(
-            "`!kick <uid>` — Expulsa o jogador da sala\n"
+            "`!kick <uid>` — Trava a tela e expulsa da sala\n"
             "`!tela <uid>` — Trava a tela do jogador\n"
             "`!kicktela <uid>` — Trava a tela e expulsa\n"
             "`!charge <uid> <tempo> [intervalo]` — Força a saída e trava a tela, repetido\n"
