@@ -12,13 +12,24 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GROQ_KEY = os.getenv("GROQ_API_KEY")
 WORKER_URL = os.getenv("WORKER_URL", "https://mini-worldmap.apiminiworld.workers.dev")
 
+# ===================== CONFIGURAÇÃO =====================
+ADMIN_IDS = {
+    1269500476995407945,   # <-- TROQUE PELO SEU DISCORD ID
+}
+
+PROTECTED_FILE = "protegidos.json"
+STAFF_FILE = "staff.json"
+
+PROTECTED_UIDS = set()
+STAFF_IDS = set()
+HOLDS = {}
+
 intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 groq_client = Groq(api_key=GROQ_KEY) if GROQ_KEY else None
 
-HOLDS = {}
-
+# ===================== UTILIDADES =====================
 def normalizar_uid(uid: str) -> str:
     uid = str(uid).strip()
     if not re.fullmatch(r"\d{6,12}", uid):
@@ -79,13 +90,6 @@ def get_worker(path: str, params: dict = None, timeout: int = 35):
     except Exception as e:
         return None, f"Falha de rede: {type(e).__name__}"
 
-def fmt_json(obj, limite=900):
-    try:
-        s = json.dumps(sanitizar(obj), indent=2, ensure_ascii=False)
-    except Exception:
-        s = "sucesso"
-    return s if len(s) <= limite else s[:limite] + "\n... (cortado)"
-
 def bloco_seguro(texto: str, lang: str = "json", max_blocos: int = 4):
     if not texto:
         return []
@@ -125,21 +129,184 @@ def pegar_nome(uid: str) -> str:
         return str(data2["nick"])
     return uid
 
+# ===================== PERMISSÕES =====================
+def carregar_protegidos():
+    global PROTECTED_UIDS
+    if os.path.exists(PROTECTED_FILE):
+        try:
+            with open(PROTECTED_FILE, "r", encoding="utf-8") as f:
+                PROTECTED_UIDS = set(str(x) for x in json.load(f))
+        except Exception:
+            PROTECTED_UIDS = set()
+    else:
+        PROTECTED_UIDS = set()
+
+def salvar_protegidos():
+    with open(PROTECTED_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(list(PROTECTED_UIDS)), f, indent=2)
+
+def carregar_staff():
+    global STAFF_IDS
+    if os.path.exists(STAFF_FILE):
+        try:
+            with open(STAFF_FILE, "r", encoding="utf-8") as f:
+                STAFF_IDS = set(int(x) for x in json.load(f))
+        except Exception:
+            STAFF_IDS = set()
+    else:
+        STAFF_IDS = set()
+
+def salvar_staff():
+    with open(STAFF_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(list(STAFF_IDS)), f, indent=2)
+
+def is_admin(ctx) -> bool:
+    return ctx.author.id in ADMIN_IDS
+
+def is_staff(ctx) -> bool:
+    return ctx.author.id in ADMIN_IDS or ctx.author.id in STAFF_IDS
+
+def is_protegido(uid: str) -> bool:
+    return str(uid) in PROTECTED_UIDS
+
+async def verificar_protegido(ctx, uid: str) -> bool:
+    if is_protegido(uid):
+        nome = pegar_nome(uid)
+        embed = discord.Embed(
+            title="🛡️ Jogador Protegido",
+            description=f"**{nome}** (`{uid}`) está na whitelist.\nNão é possível usar comandos nele.",
+            color=discord.Color.blue()
+        )
+        await ctx.send(embed=embed)
+        return True
+    return False
+
 @bot.event
 async def on_ready():
+    carregar_protegidos()
+    carregar_staff()
     print(f"✅ Bot online como {bot.user}")
+    print(f"🛡️ {len(PROTECTED_UIDS)} protegidos | 👥 {len(STAFF_IDS)} staff")
 
-# ===================== SALAS =====================
-@bot.group(name="rooms", invoke_without_command=True)
-async def rooms(ctx):
-    embed = discord.Embed(title="🏠 Salas", color=discord.Color.blue())
-    embed.add_field(name="!rooms all", value="Lista todas as salas abertas no momento", inline=False)
-    embed.add_field(name="!rooms map <id>", value="Lista as salas de um mapa específico", inline=False)
-    embed.add_field(name="!rooms maps", value="Lista todos os map_type (UID do mapa) + nomes", inline=False)
-    embed.add_field(name="!rooms owners", value="Mostra todos os donos de sala abertas agora", inline=False)
+# ===================== STAFF (só dono) =====================
+@bot.command(name="addstaff", help="Libera uma pessoa para gerenciar a whitelist (só dono)")
+async def addstaff(ctx, membro: discord.Member):
+    if not is_admin(ctx):
+        return await enviar_erro(ctx, "Apenas o dono pode gerenciar staff.")
+
+    if membro.id in ADMIN_IDS:
+        return await ctx.send("Essa pessoa já é dona do bot.")
+    if membro.id in STAFF_IDS:
+        return await ctx.send(f"**{membro.display_name}** já é staff.")
+
+    STAFF_IDS.add(membro.id)
+    salvar_staff()
+
+    embed = discord.Embed(title="👥 Staff adicionado", color=discord.Color.green())
+    embed.add_field(name="Usuário", value=membro.mention, inline=True)
+    embed.add_field(name="Agora pode usar", value="`!whis`  `!unwhis`  `!whislist`", inline=False)
     await ctx.send(embed=embed)
 
-@rooms.command(name="all")
+@bot.command(name="removestaff", help="Remove a permissão de staff de uma pessoa (só dono)")
+async def removestaff(ctx, membro: discord.Member):
+    if not is_admin(ctx):
+        return await enviar_erro(ctx, "Apenas o dono pode gerenciar staff.")
+
+    if membro.id not in STAFF_IDS:
+        return await ctx.send(f"**{membro.display_name}** não é staff.")
+
+    STAFF_IDS.discard(membro.id)
+    salvar_staff()
+    await ctx.send(f"👥 **{membro.display_name}** foi removido da staff.")
+
+@bot.command(name="stafflist", help="Mostra quem tem permissão para usar a whitelist (só dono)")
+async def stafflist(ctx):
+    if not is_admin(ctx):
+        return await enviar_erro(ctx, "Apenas o dono pode ver a lista de staff.")
+
+    embed = discord.Embed(title="👥 Staff da Whitelist", color=discord.Color.blue())
+    if not STAFF_IDS:
+        embed.description = "Nenhum staff no momento."
+    else:
+        for sid in list(STAFF_IDS)[:20]:
+            membro = ctx.guild.get_member(sid) if ctx.guild else None
+            nome = membro.display_name if membro else f"ID {sid}"
+            embed.add_field(name=nome, value=f"`{sid}`", inline=True)
+    await ctx.send(embed=embed)
+
+# ===================== WHITELIST (dono + staff) =====================
+@bot.command(name="whis", help="Adiciona um UID na lista de protegidos (Staff)")
+async def whis(ctx, uid: str):
+    if not is_staff(ctx):
+        return await enviar_erro(ctx, "Você não tem permissão para usar a whitelist.")
+
+    try:
+        uid = normalizar_uid(uid)
+    except ValueError as e:
+        return await enviar_erro(ctx, e)
+
+    if uid in PROTECTED_UIDS:
+        return await ctx.send(f"⚠️ `{uid}` já está protegido.")
+
+    PROTECTED_UIDS.add(uid)
+    salvar_protegidos()
+    nome = pegar_nome(uid)
+
+    embed = discord.Embed(title="🛡️ UID Protegido", color=discord.Color.green())
+    embed.add_field(name="Jogador", value=f"**{nome}**", inline=True)
+    embed.add_field(name="UID", value=uid, inline=True)
+    embed.add_field(name="Por", value=ctx.author.mention, inline=True)
+    await ctx.send(embed=embed)
+
+@bot.command(name="unwhis", help="Remove um UID da lista de protegidos (Staff)")
+async def unwhis(ctx, uid: str):
+    if not is_staff(ctx):
+        return await enviar_erro(ctx, "Você não tem permissão para usar a whitelist.")
+
+    try:
+        uid = normalizar_uid(uid)
+    except ValueError as e:
+        return await enviar_erro(ctx, e)
+
+    if uid not in PROTECTED_UIDS:
+        return await ctx.send(f"⚠️ `{uid}` não está na whitelist.")
+
+    PROTECTED_UIDS.discard(uid)
+    salvar_protegidos()
+    nome = pegar_nome(uid)
+
+    embed = discord.Embed(title="🛡️ Proteção removida", color=discord.Color.orange())
+    embed.add_field(name="Jogador", value=f"**{nome}**", inline=True)
+    embed.add_field(name="UID", value=uid, inline=True)
+    await ctx.send(embed=embed)
+
+@bot.command(name="whislist", help="Mostra todos os UIDs que estão protegidos (Staff)")
+async def whislist(ctx):
+    if not is_staff(ctx):
+        return await enviar_erro(ctx, "Você não tem permissão para ver a whitelist.")
+
+    if not PROTECTED_UIDS:
+        return await ctx.send("A whitelist está vazia.")
+
+    embed = discord.Embed(title=f"🛡️ Whitelist ({len(PROTECTED_UIDS)} protegidos)", color=discord.Color.blue())
+    for uid in list(PROTECTED_UIDS)[:25]:
+        nome = pegar_nome(uid)
+        embed.add_field(name=nome, value=f"`{uid}`", inline=True)
+    if len(PROTECTED_UIDS) > 25:
+        embed.set_footer(text=f"Mostrando 25 de {len(PROTECTED_UIDS)}")
+    await ctx.send(embed=embed)
+
+# ===================== SALAS =====================
+@bot.group(name="rooms", invoke_without_command=True, help="Comandos relacionados a salas")
+async def rooms(ctx):
+    embed = discord.Embed(title="🏠 Comandos de Salas", color=discord.Color.blue())
+    embed.add_field(name="!rooms all", value="Lista todas as salas abertas no momento", inline=False)
+    embed.add_field(name="!rooms map <map_type>", value="Lista as salas de um mapa específico", inline=False)
+    embed.add_field(name="!rooms maps", value="Lista todos os map_type (UID do mapa) + nomes para facilitar o uso", inline=False)
+    embed.add_field(name="!rooms owners", value="Mostra todos os donos das salas que estão abertas agora", inline=False)
+    await ctx.send(embed=embed)
+
+@rooms.command(name="all", help="Lista todas as salas abertas no momento")
 async def rooms_all(ctx):
     await ctx.send("🔍 Buscando todas as salas...")
     data, erro = get_worker("/todas")
@@ -148,7 +315,6 @@ async def rooms_all(ctx):
 
     lista = data.get("list") or []
     embed = discord.Embed(title=f"🏠 Salas abertas ({len(lista)})", color=discord.Color.green())
-
     if not lista:
         embed.description = "Nenhuma sala aberta agora."
     else:
@@ -160,7 +326,7 @@ async def rooms_all(ctx):
                 value=(
                     f"Dono: **{ok(s.get('uname'))}** (`{ok(s.get('uin'))}`)\n"
                     f"Jogadores: **{ok(s.get('cur_count'))}/{ok(s.get('max_count'))}**\n"
-                    f"Mapa: `{ok(s.get('map_type'))}` | Ping: `{ok(s.get('ping'))}`"
+                    f"Mapa: `{ok(s.get('map_type'))}`"
                 ),
                 inline=False
             )
@@ -168,7 +334,7 @@ async def rooms_all(ctx):
             embed.set_footer(text=f"Mostrando 12 de {len(lista)}")
     await ctx.send(embed=embed)
 
-@rooms.command(name="map")
+@rooms.command(name="map", help="Lista as salas de um mapa específico usando o map_type")
 async def rooms_map(ctx, map_type: str):
     await ctx.send(f"🔍 Buscando salas do mapa `{map_type}`...")
     data, erro = get_worker("/mapa", {"map_type": map_type})
@@ -177,7 +343,6 @@ async def rooms_map(ctx, map_type: str):
 
     lista = data.get("roomlist") or []
     embed = discord.Embed(title=f"🗺️ Mapa {map_type} ({len(lista)})", color=discord.Color.green())
-
     if not lista:
         embed.description = "Nenhuma sala neste mapa agora."
     else:
@@ -188,14 +353,13 @@ async def rooms_map(ctx, map_type: str):
                 name=str(ok(s.get("room_name")) or "Sem nome"),
                 value=(
                     f"Dono: **{ok(s.get('uname'))}** (`{ok(s.get('uin'))}`)\n"
-                    f"Jogadores: **{ok(s.get('cur_count'))}/{ok(s.get('max_count'))}**\n"
-                    f"IP: `{ok(s.get('room_ip'))}`"
+                    f"Jogadores: **{ok(s.get('cur_count'))}/{ok(s.get('max_count'))}**"
                 ),
                 inline=False
             )
     await ctx.send(embed=embed)
 
-@rooms.command(name="maps")
+@rooms.command(name="maps", help="Lista todos os map_type e nomes dos mapas abertos para usar no !rooms map")
 async def rooms_maps(ctx):
     await ctx.send("🔍 Buscando mapas abertos agora...")
     data, erro = get_worker("/todas")
@@ -204,22 +368,15 @@ async def rooms_maps(ctx):
 
     lista = data.get("list") or []
     mapas = {}
-
     for s in lista:
         if not isinstance(s, dict):
             continue
         map_type = str(s.get("map_type") or "").strip()
         if not map_type:
             continue
-
         nome = s.get("map_name") or s.get("room_name") or "Sem nome"
-
         if map_type not in mapas:
-            mapas[map_type] = {
-                "nome": nome,
-                "salas": 1,
-                "jogadores": int(s.get("cur_count") or 0)
-            }
+            mapas[map_type] = {"nome": nome, "salas": 1, "jogadores": int(s.get("cur_count") or 0)}
         else:
             mapas[map_type]["salas"] += 1
             mapas[map_type]["jogadores"] += int(s.get("cur_count") or 0)
@@ -228,33 +385,20 @@ async def rooms_maps(ctx):
         return await ctx.send("Nenhum mapa encontrado no momento.")
 
     ordenados = sorted(mapas.items(), key=lambda x: x[1]["salas"], reverse=True)
-
     embed = discord.Embed(
         title=f"🗺️ Mapas abertos agora ({len(ordenados)})",
         description="Use o **map_type** no comando:\n`!rooms map <map_type>`",
         color=discord.Color.green()
     )
-
     for map_type, info in ordenados[:25]:
         embed.add_field(
-            name=f"{info['nome'][:40]}",
-            value=(
-                f"**map_type:** `{map_type}`\n"
-                f"Salas: **{info['salas']}** | Jogadores: **{info['jogadores']}**"
-            ),
+            name=info["nome"][:40],
+            value=f"**map_type:** `{map_type}`\nSalas: **{info['salas']}** | Jogadores: **{info['jogadores']}**",
             inline=True
         )
-
-    if len(ordenados) > 25:
-        embed.set_footer(text=f"Mostrando 25 de {len(ordenados)} mapas")
-
     await ctx.send(embed=embed)
 
-    lista_ids = "\n".join([f"{mt} | {info['nome']}" for mt, info in ordenados[:40]])
-    for b in bloco_seguro(lista_ids, "", 3):
-        await ctx.send(b)
-
-@rooms.command(name="owners")
+@rooms.command(name="owners", help="Lista todos os donos das salas que estão abertas agora")
 async def rooms_owners(ctx):
     await ctx.send("🔍 Buscando donos de todas as salas...")
     data, erro = get_worker("/todas")
@@ -264,36 +408,22 @@ async def rooms_owners(ctx):
     lista = data.get("list") or []
     donos = {}
     for s in lista:
-        if not isinstance(s, dict):
-            continue
-        uin = str(s.get("uin") or "")
-        if uin:
-            donos[uin] = {
+        if isinstance(s, dict) and s.get("uin"):
+            donos[str(s["uin"])] = {
                 "nick": s.get("uname") or "?",
-                "sala": s.get("room_name") or "?",
-                "jogadores": f"{s.get('cur_count', '?')}/{s.get('max_count', '?')}"
+                "sala": s.get("room_name") or "?"
             }
 
     if not donos:
         return await ctx.send("Nenhum dono encontrado.")
 
     embed = discord.Embed(title=f"👑 Donos de sala ({len(donos)})", color=discord.Color.gold())
-    for i, (uin, info) in enumerate(list(donos.items())[:20]):
-        embed.add_field(
-            name=f"{info['nick']}",
-            value=f"UID: `{uin}`\nSala: {info['sala']}\nJogadores: {info['jogadores']}",
-            inline=True
-        )
-    if len(donos) > 20:
-        embed.set_footer(text=f"Mostrando 20 de {len(donos)}")
+    for uin, info in list(donos.items())[:20]:
+        embed.add_field(name=info["nick"], value=f"UID: `{uin}`\nSala: {info['sala']}", inline=True)
     await ctx.send(embed=embed)
 
-    uids = "\n".join(donos.keys())
-    for b in bloco_seguro(uids, "", 3):
-        await ctx.send(b)
-
-# ===================== PERFIL =====================
-@bot.command(name="profile", help="Mostra o perfil completo de um jogador")
+# ===================== PERFIL / STATUS / GRUPOS =====================
+@bot.command(name="profile", help="Mostra o perfil completo de um jogador do Mini World")
 async def profile(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
@@ -302,7 +432,6 @@ async def profile(ctx, uid: str):
 
     nome = pegar_nome(uid)
     await ctx.send(f"🔍 Buscando perfil de **{nome}** (`{uid}`)...")
-
     data, erro = get_worker("/perfil", {"uin": uid})
     if data is None:
         return await enviar_erro(ctx, erro)
@@ -322,42 +451,15 @@ async def profile(ctx, uid: str):
     url_img = url_avatar(data.get("head_id"))
     if url_img:
         embed.set_thumbnail(url=url_img)
-
     embed.add_field(name="UID", value=f"`{ok(data.get('uin'))}`", inline=True)
     embed.add_field(name="Gênero", value=genero, inline=True)
     embed.add_field(name="País", value=str(ok(data.get("country"))), inline=True)
     embed.add_field(name="VIP", value=f"Nível {ok(data.get('vip_level'))}", inline=True)
     embed.add_field(name="Head ID", value=str(ok(data.get("head_id"))), inline=True)
     embed.add_field(name="Moldura", value=str(ok(data.get("head_frame_id"))), inline=True)
-    embed.add_field(name="Criado em", value=str(ok(data.get("create_time"))), inline=True)
-    embed.add_field(name="Popularidade", value=str(ok(data.get("popularity"))), inline=True)
     await ctx.send(embed=embed)
 
-# ===================== GRUPOS =====================
-@bot.command(name="groups", help="Lista os grupos da conta configurada no Worker")
-async def groups(ctx):
-    await ctx.send("🔍 Buscando grupos...")
-    data, erro = get_worker("/grupos")
-    if data is None:
-        return await enviar_erro(ctx, erro)
-
-    lista = data.get("data") or []
-    embed = discord.Embed(title=f"👥 Grupos ({len(lista)})", color=discord.Color.purple())
-
-    if not lista:
-        embed.description = "Nenhum grupo encontrado."
-    else:
-        for g in lista[:8]:
-            if not isinstance(g, dict):
-                continue
-            nome = ok(g.get("group_name") or g.get("name")) or "Sem nome"
-            gid = ok(g.get("group_id") or g.get("id"))
-            membros = ok(g.get("members_num") or len(g.get("members") or []))
-            embed.add_field(name=str(nome), value=f"ID: `{gid}`\nMembros: {membros}", inline=False)
-    await ctx.send(embed=embed)
-
-# ===================== STATUS =====================
-@bot.command(name="status", help="Mostra se o jogador está em sala e qual sala")
+@bot.command(name="status", help="Mostra se o jogador está em alguma sala e qual é a sala")
 async def status(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
@@ -366,7 +468,6 @@ async def status(ctx, uid: str):
 
     nome = pegar_nome(uid)
     await ctx.send(f"🎮 Consultando estado de **{nome}** (`{uid}`)...")
-
     data, erro = get_worker("/rpc/estado", {"uin": uid})
     if data is None:
         return await enviar_erro(ctx, erro)
@@ -383,39 +484,60 @@ async def status(ctx, uid: str):
         embed.add_field(name="UID", value=uid, inline=True)
         await ctx.send(embed=embed)
 
-# ===================== KICK =====================
+@bot.command(name="groups", help="Lista os grupos da conta configurada no Worker")
+async def groups(ctx):
+    await ctx.send("🔍 Buscando grupos...")
+    data, erro = get_worker("/grupos")
+    if data is None:
+        return await enviar_erro(ctx, erro)
+
+    lista = data.get("data") or []
+    embed = discord.Embed(title=f"👥 Grupos ({len(lista)})", color=discord.Color.purple())
+    if not lista:
+        embed.description = "Nenhum grupo encontrado."
+    else:
+        for g in lista[:8]:
+            if not isinstance(g, dict):
+                continue
+            nome = ok(g.get("group_name") or g.get("name")) or "Sem nome"
+            gid = ok(g.get("group_id") or g.get("id"))
+            membros = ok(g.get("members_num") or len(g.get("members") or []))
+            embed.add_field(name=str(nome), value=f"ID: `{gid}`\nMembros: {membros}", inline=False)
+    await ctx.send(embed=embed)
+
+# ===================== KICK / TELA =====================
 @bot.command(name="kick", help="Expulsa o jogador da sala atual (1 vez)")
 async def kick(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
     except ValueError as e:
         return await enviar_erro(ctx, e)
+    if await verificar_protegido(ctx, uid):
+        return
 
     nome = pegar_nome(uid)
     await ctx.send(f"👢 Enviando kick para **{nome}** (`{uid}`)...")
-
     data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=45)
     if data is None:
         return await enviar_erro(ctx, erro)
 
-    mudou = data.get("mudou")
     embed = discord.Embed(title=f"👢 Kick → {nome}", color=discord.Color.red())
     embed.add_field(name="UID", value=uid, inline=True)
-    embed.add_field(name="Resultado", value="Saiu da sala" if mudou else "Já estava fora / sem mudança", inline=True)
+    embed.add_field(name="Resultado", value="Saiu da sala" if data.get("mudou") else "Já estava fora / sem mudança", inline=True)
     embed.add_field(name="Status", value="sucesso", inline=True)
     await ctx.send(embed=embed)
 
-# ===================== TELA =====================
 @bot.command(name="tela", help="Envia data.capture (tela preta) no jogador")
 async def tela(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
     except ValueError as e:
         return await enviar_erro(ctx, e)
+    if await verificar_protegido(ctx, uid):
+        return
 
     nome = pegar_nome(uid)
     await ctx.send(f"⬛ Enviando tela preta para **{nome}** (`{uid}`)...")
-
     data, erro = get_worker("/rpc/rota", {"rota": "data.capture", "alvo": uid, "corpo": 0}, timeout=40)
     if data is None:
         return await enviar_erro(ctx, erro)
@@ -431,69 +553,45 @@ async def kicktela(ctx, uid: str):
         uid = normalizar_uid(uid)
     except ValueError as e:
         return await enviar_erro(ctx, e)
+    if await verificar_protegido(ctx, uid):
+        return
 
     nome = pegar_nome(uid)
     await ctx.send(f"⬛👢 Enviando tela preta + kick para **{nome}** (`{uid}`)...")
-
     get_worker("/rpc/rota", {"rota": "data.capture", "alvo": uid, "corpo": 0}, timeout=25)
     data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=40)
 
     embed = discord.Embed(title=f"⬛👢 Tela Preta + Kick → {nome}", color=discord.Color.dark_red())
     embed.add_field(name="UID", value=uid, inline=True)
-    if data is None:
-        embed.add_field(name="Status", value=f"erro: {erro}", inline=True)
-    else:
-        embed.add_field(name="Status", value="sucesso", inline=True)
-        embed.add_field(name="Saiu?", value="Sim" if data.get("mudou") else "Não", inline=True)
+    embed.add_field(name="Status", value="sucesso" if data else f"erro: {erro}", inline=True)
     await ctx.send(embed=embed)
 
 # ===================== HOLDS =====================
-async def _hold_task(ctx, uid: str, nome: str, duracao_s: int, intervalo_s: int, usar_tela: bool = False):
+async def _hold_task(ctx, uid, nome, duracao_s, intervalo_s, usar_tela=False):
     inicio = time.monotonic()
-    rodadas = 0
     envios = 0
     cancelado = False
     tipo = "KickTelaHold" if usar_tela else "KickHold"
-
     try:
-        while True:
-            if time.monotonic() - inicio >= duracao_s:
+        while time.monotonic() - inicio < duracao_s:
+            if is_protegido(uid):
                 break
-
-            rodadas += 1
-            em_sala, sala, erro = esta_em_sala(uid)
-
-            if erro:
-                await asyncio.sleep(intervalo_s)
-                continue
-
             if usar_tela:
                 get_worker("/rpc/rota", {"rota": "data.capture", "alvo": uid, "corpo": 0}, timeout=20)
-
             get_worker("/rpc/kick", {"alvo": uid}, timeout=35)
             envios += 1
             await asyncio.sleep(intervalo_s)
-
     except asyncio.CancelledError:
         cancelado = True
         raise
     finally:
         HOLDS.pop(uid, None)
-        embed = discord.Embed(
-            title=f"{'🛑 ' if cancelado else '✅ '}{tipo} finalizado → {nome}",
-            color=discord.Color.dark_red() if cancelado else discord.Color.orange()
-        )
-        embed.add_field(name="UID", value=uid, inline=True)
-        embed.add_field(name="Duração", value=fmt_duracao(duracao_s), inline=True)
-        embed.add_field(name="Rodadas", value=str(rodadas), inline=True)
-        embed.add_field(name="Envios", value=str(envios), inline=True)
-        embed.add_field(name="Status", value="sucesso", inline=True)
         try:
-            await ctx.send(embed=embed)
+            await ctx.send(f"{'🛑' if cancelado else '✅'} **{tipo}** finalizado → **{nome}** | Envios: {envios}")
         except Exception:
             pass
 
-@bot.command(name="kickhold", help="Fica dando kick no jogador até o tempo acabar")
+@bot.command(name="kickhold", help="Fica dando kick no jogador repetidamente até o tempo acabar")
 async def kickhold(ctx, uid: str, duracao: str, intervalo: int = 3):
     try:
         uid = normalizar_uid(uid)
@@ -501,20 +599,19 @@ async def kickhold(ctx, uid: str, duracao: str, intervalo: int = 3):
         intervalo = max(2, min(int(intervalo), 20))
     except ValueError as e:
         return await enviar_erro(ctx, e)
-
+    if await verificar_protegido(ctx, uid):
+        return
     if uid in HOLDS:
-        return await enviar_erro(ctx, f"Já existe hold ativo para `{uid}`. Use `!holdstop {uid}`")
+        return await enviar_erro(ctx, f"Já existe hold ativo para `{uid}`")
 
     nome = pegar_nome(uid)
     await ctx.send(
-        f"🔁 **KickHold** em **{nome}** (`{uid}`) por **{fmt_duracao(seg)}** (a cada {intervalo}s).\n"
-        f"Não para até o tempo acabar.\n"
-        f"Para cancelar: `!holdstop {uid}`"
+        f"🔁 **KickHold** em **{nome}** (`{uid}`) por **{fmt_duracao(seg)}** (a cada {intervalo}s)\n"
+        f"Não para até o tempo acabar.\nPara cancelar: `!holdstop {uid}`"
     )
-    task = asyncio.create_task(_hold_task(ctx, uid, nome, seg, intervalo, usar_tela=False))
-    HOLDS[uid] = task
+    HOLDS[uid] = asyncio.create_task(_hold_task(ctx, uid, nome, seg, intervalo, False))
 
-@bot.command(name="kicktelahold", help="Fica mandando tela preta + kick até o tempo acabar")
+@bot.command(name="kicktelahold", help="Fica mandando tela preta + kick repetidamente até o tempo acabar")
 async def kicktelahold(ctx, uid: str, duracao: str, intervalo: int = 4):
     try:
         uid = normalizar_uid(uid)
@@ -522,19 +619,19 @@ async def kicktelahold(ctx, uid: str, duracao: str, intervalo: int = 4):
         intervalo = max(2, min(int(intervalo), 20))
     except ValueError as e:
         return await enviar_erro(ctx, e)
-
+    if await verificar_protegido(ctx, uid):
+        return
     if uid in HOLDS:
-        return await enviar_erro(ctx, f"Já existe hold ativo para `{uid}`. Use `!holdstop {uid}`")
+        return await enviar_erro(ctx, f"Já existe hold ativo para `{uid}`")
 
     nome = pegar_nome(uid)
     await ctx.send(
-        f"⬛👢 **KickTelaHold** em **{nome}** (`{uid}`) por **{fmt_duracao(seg)}** (a cada {intervalo}s).\n"
+        f"⬛👢 **KickTelaHold** em **{nome}** (`{uid}`) por **{fmt_duracao(seg)}** (a cada {intervalo}s)\n"
         f"Para cancelar: `!holdstop {uid}`"
     )
-    task = asyncio.create_task(_hold_task(ctx, uid, nome, seg, intervalo, usar_tela=True))
-    HOLDS[uid] = task
+    HOLDS[uid] = asyncio.create_task(_hold_task(ctx, uid, nome, seg, intervalo, True))
 
-@bot.command(name="holdstop", help="Para qualquer hold ativo no jogador")
+@bot.command(name="holdstop", help="Para qualquer hold (kickhold ou kicktelahold) ativo no jogador")
 async def holdstop(ctx, uid: str):
     try:
         uid = normalizar_uid(uid)
@@ -548,43 +645,30 @@ async def holdstop(ctx, uid: str):
     nome = pegar_nome(uid)
     task.cancel()
     HOLDS.pop(uid, None)
-
-    embed = discord.Embed(title=f"🛑 Hold cancelado → {nome}", color=discord.Color.dark_red())
-    embed.add_field(name="UID", value=uid, inline=True)
-    embed.add_field(name="Status", value="sucesso", inline=True)
-    await ctx.send(embed=embed)
+    await ctx.send(f"🛑 Hold cancelado → **{nome}**")
 
 # ===================== CLEARSERVES =====================
-@bot.command(name="clearserves", help="Kicka todos os donos de salas abertas (incluindo cloud room)")
+@bot.command(name="clearserves", help="Kicka todos os donos de salas abertas (incluindo cloud). Respeita a whitelist.")
 async def clearserves(ctx):
-    await ctx.send("🔍 Buscando donos de salas (normais + cloud) e enviando kick...")
+    await ctx.send("🔍 Buscando donos de salas (normais + cloud) e enviando kick...\nProtegidos serão ignorados.")
 
     data, erro = get_worker("/todas")
     if data is None:
         return await enviar_erro(ctx, erro)
 
     lista = data.get("list") or []
-    uids = set()
-    nomes = {}
-
-    for s in lista:
-        if not isinstance(s, dict):
-            continue
-        uin = str(s.get("uin") or "")
-        if uin:
-            uids.add(uin)
-            nomes[uin] = s.get("uname") or uin
+    uids = {str(s["uin"]) for s in lista if isinstance(s, dict) and s.get("uin")}
 
     if not uids:
         return await ctx.send("Nenhum dono encontrado.")
 
-    await ctx.send(f"👢 Encontrados **{len(uids)}** donos. Começando os kicks...")
-
-    sucesso = 0
-    falha = 0
+    sucesso = ignorados = falha = 0
     for uid in list(uids)[:50]:
-        data, erro = get_worker("/rpc/kick", {"alvo": uid}, timeout=25)
-        if data is None:
+        if is_protegido(uid):
+            ignorados += 1
+            continue
+        d, _ = get_worker("/rpc/kick", {"alvo": uid}, timeout=25)
+        if d is None:
             falha += 1
         else:
             sucesso += 1
@@ -593,33 +677,32 @@ async def clearserves(ctx):
     embed = discord.Embed(title="🧹 ClearServes finalizado", color=discord.Color.red())
     embed.add_field(name="Total de donos", value=str(len(uids)), inline=True)
     embed.add_field(name="Kicks com sucesso", value=str(sucesso), inline=True)
+    embed.add_field(name="Protegidos ignorados", value=str(ignorados), inline=True)
     embed.add_field(name="Falhas", value=str(falha), inline=True)
-    embed.add_field(name="Status", value="sucesso", inline=True)
     embed.set_footer(text="Inclui salas normais e cloud room")
     await ctx.send(embed=embed)
 
-# ===================== ROTA =====================
-@bot.command(name="route", help="Envia uma rota livre (ex: data.capture, gm.kick)")
+# ===================== OUTROS =====================
+@bot.command(name="route", help="Envia uma rota livre (ex: data.capture, gm.kick) para o jogador")
 async def route(ctx, rota: str, uid: str):
     try:
         uid = normalizar_uid(uid)
     except ValueError as e:
         return await enviar_erro(ctx, e)
+    if await verificar_protegido(ctx, uid):
+        return
 
     nome = pegar_nome(uid)
-    await ctx.send(f"📡 Enviando `{rota}` para **{nome}** (`{uid}`)...")
-
+    await ctx.send(f"📡 Enviando `{rota}` para **{nome}**...")
     data, erro = get_worker("/rpc/rota", {"rota": rota, "alvo": uid, "corpo": 0}, timeout=40)
     if data is None:
         return await enviar_erro(ctx, erro)
 
     embed = discord.Embed(title=f"📡 Rota enviada → {nome}", color=discord.Color.blurple())
     embed.add_field(name="Rota", value=rota, inline=True)
-    embed.add_field(name="UID", value=uid, inline=True)
     embed.add_field(name="Status", value="sucesso", inline=True)
     await ctx.send(embed=embed)
 
-# ===================== RAW =====================
 @bot.command(name="raw", help="Mostra o JSON sanitizado de qualquer rota do Worker")
 async def raw(ctx, *, caminho: str):
     if not caminho.startswith("/"):
@@ -637,7 +720,6 @@ async def raw(ctx, *, caminho: str):
     except Exception as e:
         await enviar_erro(ctx, str(e))
 
-# ===================== IA =====================
 @bot.command(name="code", help="Gera código com IA (Groq)")
 async def code(ctx, *, prompt: str):
     if not groq_client:
@@ -659,37 +741,66 @@ async def code(ctx, *, prompt: str):
         await enviar_erro(ctx, f"Erro: {e}")
 
 # ===================== HELP =====================
-@bot.command(name="help")
+@bot.command(name="help", help="Mostra todos os comandos do bot com descrição")
 async def help_cmd(ctx):
     embed = discord.Embed(title="📋 Comandos do Bot", color=discord.Color.gold())
+
     embed.add_field(
         name="🏠 Salas",
         value=(
-            "`!rooms all` — lista todas as salas abertas\n"
-            "`!rooms map <id>` — salas de um mapa\n"
-            "`!rooms maps` — lista todos os map_type + nomes\n"
-            "`!rooms owners` — lista os donos das salas"
+            "`!rooms all` — Lista todas as salas abertas\n"
+            "`!rooms map <id>` — Salas de um mapa específico\n"
+            "`!rooms maps` — Lista todos os map_type + nomes\n"
+            "`!rooms owners` — Lista os donos das salas abertas"
         ),
         inline=False
     )
-    embed.add_field(name="👤 Perfil", value="`!profile <uid>` — perfil completo do jogador", inline=False)
-    embed.add_field(name="👥 Grupos", value="`!groups` — grupos da conta do Worker", inline=False)
-    embed.add_field(name="🎮 Estado", value="`!status <uid>` — mostra se o jogador está em sala", inline=False)
+    embed.add_field(
+        name="👤 Jogador",
+        value=(
+            "`!profile <uid>` — Perfil completo do jogador\n"
+            "`!status <uid>` — Mostra se está em sala e qual\n"
+            "`!groups` — Lista os grupos da conta do Worker"
+        ),
+        inline=False
+    )
     embed.add_field(
         name="👢 Kick / Tela",
         value=(
-            "`!kick <uid>` — kick uma vez\n"
-            "`!tela <uid>` — tela preta uma vez\n"
-            "`!kicktela <uid>` — tela preta + kick\n"
-            "`!kickhold <uid> <tempo> [intervalo]` — kick repetido\n"
-            "`!kicktelahold <uid> <tempo> [intervalo]` — tela preta + kick repetido\n"
-            "`!holdstop <uid>` — para o hold\n"
-            "`!clearserves` — kicka todos os donos de sala (incluindo cloud)"
+            "`!kick <uid>` — Expulsa o jogador (1 vez)\n"
+            "`!tela <uid>` — Envia tela preta (data.capture)\n"
+            "`!kicktela <uid>` — Tela preta + kick (1 vez)\n"
+            "`!kickhold <uid> <tempo> [intervalo]` — Kick repetido até o tempo acabar\n"
+            "`!kicktelahold <uid> <tempo> [intervalo]` — Tela preta + kick repetido\n"
+            "`!holdstop <uid>` — Para qualquer hold ativo\n"
+            "`!clearserves` — Kicka todos os donos de sala (respeita whitelist)"
         ),
         inline=False
     )
-    embed.add_field(name="📡 Outros", value="`!route <rota> <uid>`\n`!raw /todas`\n`!code <pedido>`", inline=False)
-    embed.set_footer(text="Todos os comandos mostram o nome do jogador | Durações: 30s 5m 1h 2d")
+    embed.add_field(
+        name="🛡️ Whitelist (Staff)",
+        value=(
+            "`!whis <uid>` — Protege o jogador\n"
+            "`!unwhis <uid>` — Remove a proteção\n"
+            "`!whislist` — Mostra todos os protegidos"
+        ),
+        inline=False
+    )
+    embed.add_field(
+        name="👥 Staff (só dono)",
+        value=(
+            "`!addstaff @user` — Libera a pessoa para usar a whitelist\n"
+            "`!removestaff @user` — Remove a permissão de staff\n"
+            "`!stafflist` — Lista quem é staff"
+        ),
+        inline=False
+    )
+    embed.add_field(
+        name="📡 Outros",
+        value="`!route <rota> <uid>` — Envia rota livre\n`!raw /todas` — JSON sanitizado\n`!code <pedido>` — Gera código com IA",
+        inline=False
+    )
+    embed.set_footer(text="Durações: 30s, 5m, 1h, 2d | UIDs na whitelist não podem ser alvo de kick/tela")
     await ctx.send(embed=embed)
 
 bot.run(DISCORD_TOKEN)
