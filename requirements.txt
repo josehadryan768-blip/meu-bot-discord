@@ -1,6 +1,11 @@
 discord.py
+aiohttp
+cachetools
 requests
-groq
 staypresent
 Flask
 waitress
+pydantic-settings
+msgpack
+websockets
+python-dotenv
